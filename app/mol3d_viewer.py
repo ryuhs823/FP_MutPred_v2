@@ -18,7 +18,7 @@ import pandas as pd
 import streamlit as st
 from Bio.PDB import PDBParser
 
-from src.data_utils import CTXM14_CATALYTIC_POSITIONS
+from src.data_utils import CTXM14_CATALYTIC_POSITIONS, TAU_DEL
 from src.splits import DATASET_TO_PROTEIN
 
 _SUBSTRATE_CLASS_COLORS: Dict[str, str] = {
@@ -114,6 +114,56 @@ def summarize_second_shell_sites(ranked_df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def summarize_first_shell_sites(df: pd.DataFrame) -> List[Dict[str, Any]]:
+    """Summarize all unique 1st-shell residue positions and their deleterious mutations."""
+    if df.empty:
+        return []
+
+    # Collect every residue annotated as 1st-shell in either slot (a or b)
+    wt_by_pos: Dict[int, str] = {}
+    for pos_col, wt_col, shell_col in [("pos_a", "wt_a", "shell_a"), ("pos_b", "wt_b", "shell_b")]:
+        sub = df.loc[df[shell_col] == "1st", [pos_col, wt_col]].drop_duplicates()
+        for p, w in zip(sub[pos_col].astype(int), sub[wt_col].astype(str)):
+            wt_by_pos.setdefault(int(p), str(w))
+
+    # Summarize deleterious 1st-shell mutations paired with 2nd-shell candidates
+    del_sub = df[(df["shell_a"] == "1st") & (df["shell_b"] == "2nd") & (df["y_a"] < TAU_DEL)]
+    muts_by_pos: Dict[int, List[Dict[str, Any]]] = {}
+    for (pa, wa, ma), grp in del_sub.groupby(["pos_a", "wt_a", "mut_a"], sort=True):
+        n_res = int(grp["is_rescue"].sum())
+        muts_by_pos.setdefault(int(pa), []).append(
+            {
+                "mut": f"{wa}{int(pa)}{ma}",
+                "y_a": round(float(grp["y_a"].mean()), 3),
+                "n_2nd_rescues": n_res,
+                "n_candidates": int(len(grp)),
+            }
+        )
+
+    sites: List[Dict[str, Any]] = []
+    for pos in sorted(wt_by_pos.keys()):
+        wt = wt_by_pos[pos]
+        del_list = sorted(
+            muts_by_pos.get(pos, []),
+            key=lambda m: (-int(m["n_2nd_rescues"]), float(m["y_a"]), str(m["mut"])),
+        )
+        total_rescues = sum(int(m["n_2nd_rescues"]) for m in del_list)
+        n_rescued_muts = sum(1 for m in del_list if int(m["n_2nd_rescues"]) > 0)
+        sites.append(
+            {
+                "pos_a": int(pos),
+                "wt_a": wt,
+                "site_label": f"{wt}{pos}",
+                "n_deleterious": len(del_list),
+                "n_rescued_muts": n_rescued_muts,
+                "total_2nd_rescues": total_rescues,
+                "best_query_label": del_list[0]["mut"] if del_list else None,
+                "top_deleterious": del_list[:7],
+            }
+        )
+    return sites
+
+
 def _strip_pdb_for_viewer(raw_pdb_text: str, keep_chains: Tuple[str, ...]) -> str:
     """Drop crystallographic waters and metadata lines to minimize payload and parse time."""
     keep_set = set(keep_chains)
@@ -199,6 +249,8 @@ def build_viewer_payload(
     substrate_class_by_pos: Optional[Dict[int, str]] = None,
     all_first_shell_dms: Optional[Sequence[int]] = None,
     all_second_shell_dms: Optional[Sequence[int]] = None,
+    first_shell_site_summaries: Optional[Sequence[Dict[str, Any]]] = None,
+    show_all_first_shell: bool = True,
     show_all_labels: bool = True,
     show_all_distances: bool = False,
     show_surface: bool = False,
@@ -430,6 +482,42 @@ def build_viewer_payload(
         else []
     )
 
+    first_shell_sites_payload: List[Dict[str, Any]] = []
+    if first_shell_site_summaries:
+        for s in first_shell_site_summaries:
+            pa = int(s["pos_a"])
+            pdb_pa = dms_to_pdb.get(pa)
+            if pdb_pa is None or int(pdb_pa) not in coords:
+                continue
+            first_shell_sites_payload.append(
+                {
+                    **s,
+                    "pdb_res": int(pdb_pa),
+                    "xyz": coords[int(pdb_pa)],
+                    "is_active": pa == int(pos_a),
+                }
+            )
+    elif all_first_shell_dms:
+        for pa in sorted({int(p) for p in all_first_shell_dms}):
+            pdb_pa = dms_to_pdb.get(pa)
+            if pdb_pa is None or int(pdb_pa) not in coords:
+                continue
+            first_shell_sites_payload.append(
+                {
+                    "pos_a": pa,
+                    "wt_a": wt_a if pa == int(pos_a) else "",
+                    "site_label": f"{wt_a}{pa}" if pa == int(pos_a) else str(pa),
+                    "n_deleterious": 0,
+                    "n_rescued_muts": 0,
+                    "total_2nd_rescues": 0,
+                    "best_query_label": None,
+                    "top_deleterious": [],
+                    "pdb_res": int(pdb_pa),
+                    "xyz": coords[int(pdb_pa)],
+                    "is_active": pa == int(pos_a),
+                }
+            )
+
     focused_site_info = next((s for s in second_shell_sites if s["pos_b"] == focused_pos_b), None)
     return {
         "pdb_key": f"{dataset_key}::{pdb_cache['pdb_name']}",
@@ -441,6 +529,7 @@ def build_viewer_payload(
         "catalytic_pdb_resi": catalytic_pdb_resi,
         "all_first_shell_pdb": all_first_pdb,
         "all_second_shell_pdb": all_second_pdb,
+        "first_shell_sites": first_shell_sites_payload,
         "ligand": ligand_payload,
         "first_shell": {
             "pos_a": int(pos_a),
@@ -466,6 +555,7 @@ def build_viewer_payload(
         "second_shell_sites": second_shell_sites,
         "color_mode": effective_color_mode,
         "epi_range": [float(epi_min), float(epi_max)],
+        "show_all_first_shell": bool(show_all_first_shell),
         "show_all_labels": bool(show_all_labels),
         "show_all_distances": bool(show_all_distances),
         "show_surface": bool(show_surface),
@@ -746,8 +836,8 @@ function fmtSigned(v, digits = 2) {
   return (n >= 0 ? "+" : "") + n.toFixed(digits);
 }
 
-function showFirstShellInspector(inspectorEl, fs) {
-  if (!inspectorEl || !fs) return;
+function showFirstShellInspector(inspectorEl, fsSite, activeQuery) {
+  if (!inspectorEl || !fsSite) return;
   inspectorEl.classList.remove("fp-hover-active");
   inspectorEl.classList.add("fp-hover-first");
   inspectorEl.textContent = "";
@@ -759,25 +849,71 @@ function showFirstShellInspector(inspectorEl, fs) {
   titleWrap.className = "fp-mol-hover-title-wrap";
   const pill = document.createElement("span");
   pill.className = "fp-mol-mode-pill fp-pill-first";
-  pill.textContent = "Hovering 1st-shell";
+  pill.textContent = fsSite.is_active ? "Active 1st-shell" : "1st-shell site";
   const title = document.createElement("div");
   title.className = "fp-mol-hover-title";
-  title.textContent = fs.label;
+  title.textContent = fsSite.is_active && activeQuery ? activeQuery.label : fsSite.site_label;
   titleWrap.appendChild(pill);
   titleWrap.appendChild(title);
 
   const dist = document.createElement("div");
   dist.className = "fp-mol-hover-dist";
-  dist.textContent = `${fs.dist_site_a.toFixed(2)} Å to active site / interface`;
+  const rescuedTxt =
+    fsSite.total_2nd_rescues > 0 ? ` • ${fsSite.total_2nd_rescues} ★ rescues` : "";
+  dist.textContent = `${fsSite.n_deleterious} deleterious mut${fsSite.n_deleterious === 1 ? "" : "s"}${rescuedTxt}`;
   hdr.appendChild(titleWrap);
   hdr.appendChild(dist);
-
-  const sub = document.createElement("div");
-  sub.className = "fp-mol-hover-sub";
-  sub.textContent = `Deleterious 1st-shell query mutation • y_A = ${fmtSigned(fs.y_a, 2)} (log10 relative to WT). Hover any teal/green 2nd-shell residue above to inspect its advantageous mutations.`;
-
   inspectorEl.appendChild(hdr);
-  inspectorEl.appendChild(sub);
+
+  if (fsSite.is_active && activeQuery) {
+    const sub = document.createElement("div");
+    sub.className = "fp-mol-hover-sub";
+    sub.textContent = `Current query: y_A = ${fmtSigned(activeQuery.y_a, 2)} • ${activeQuery.dist_site_a.toFixed(2)} Å to active site / interface`;
+    inspectorEl.appendChild(sub);
+  }
+
+  const muts = fsSite.top_deleterious || [];
+  if (muts.length > 0) {
+    const grid = document.createElement("div");
+    grid.className = "fp-mol-mut-grid";
+    for (const m of muts.slice(0, 7)) {
+      const chip = document.createElement("div");
+      chip.className = "fp-mol-mut-chip" + (m.n_2nd_rescues > 0 ? " fp-chip-rescue" : "");
+
+      const name = document.createElement("span");
+      name.className = "fp-mol-mut-name";
+      name.textContent = m.mut;
+      if (m.n_2nd_rescues > 0) {
+        const star = document.createElement("span");
+        star.className = "fp-star-badge";
+        star.textContent = `★${m.n_2nd_rescues}`;
+        name.appendChild(star);
+      }
+
+      const stats = document.createElement("span");
+      stats.className = "fp-mol-mut-stats";
+      stats.textContent = `y_A ${fmtSigned(m.y_a, 2)}`;
+
+      chip.appendChild(name);
+      chip.appendChild(stats);
+      grid.appendChild(chip);
+    }
+    inspectorEl.appendChild(grid);
+  } else {
+    const empty = document.createElement("div");
+    empty.className = "fp-mol-hover-sub";
+    empty.textContent = "1st-shell active-site / interface residue (no deleterious 1st–2nd pairs in dataset).";
+    inspectorEl.appendChild(empty);
+  }
+
+  const foot = document.createElement("div");
+  foot.className = "fp-mol-hover-foot";
+  if (!fsSite.is_active && fsSite.best_query_label) {
+    foot.textContent = `Click residue to switch query to ${fsSite.best_query_label} (zero model reload)`;
+  } else {
+    foot.textContent = "Hover any green/teal 2nd-shell residue to inspect its advantageous mutations";
+  }
+  inspectorEl.appendChild(foot);
 }
 
 function showSiteInspector(inspectorEl, site, isHovering) {
@@ -1096,7 +1232,52 @@ function applyScene(state, data) {
     });
   }
 
-  // Deleterious 1st-shell mutation: bold red + hover card
+  // Render all other 1st-shell amino acids simultaneously (soft coral) so the full 1st-shell ring is visible
+  const fsSites = data.first_shell_sites || [];
+  if (data.show_all_first_shell && fsSites.length > 0) {
+    for (const fsSite of fsSites) {
+      if (fsSite.is_active) continue;
+      viewer.addStyle(
+        { chain: data.chain_id, resi: fsSite.pdb_res },
+        {
+          stick: { color: "#FF8A65", radius: 0.19 },
+          sphere: { color: "#FF8A65", scale: 0.22 },
+        }
+      );
+      if (data.show_all_labels && fsSite.xyz) {
+        viewer.addLabel(`1st: ${fsSite.site_label}`, {
+          position: { x: fsSite.xyz[0], y: fsSite.xyz[1], z: fsSite.xyz[2] },
+          backgroundColor: "#4A1C1A",
+          fontColor: "#FFCCBC",
+          fontSize: 10,
+          backgroundOpacity: 0.84,
+        });
+      }
+      viewer.setHoverable(
+        { chain: data.chain_id, resi: fsSite.pdb_res },
+        true,
+        () => showFirstShellInspector(state.inspectorEl, fsSite, data.first_shell),
+        () => showDefaultFocusedInspector(state, state.pendingData || data)
+      );
+      if (fsSite.best_query_label) {
+        viewer.setClickable({ chain: data.chain_id, resi: fsSite.pdb_res }, true, () => {
+          if (typeof state.setTriggerValue === "function") {
+            state.setTriggerValue("clicked_first_shell_mut", fsSite.best_query_label);
+          }
+        });
+      }
+    }
+  }
+
+  // Active deleterious 1st-shell query mutation: bold crimson red + hover card
+  const activeFsSite = fsSites.find((s) => s.is_active) || {
+    pos_a: data.first_shell.pos_a,
+    site_label: data.first_shell.label,
+    n_deleterious: 1,
+    total_2nd_rescues: 0,
+    top_deleterious: [],
+    is_active: true,
+  };
   viewer.addStyle(
     { chain: data.chain_id, resi: data.first_shell.pdb_res },
     {
@@ -1107,7 +1288,7 @@ function applyScene(state, data) {
   viewer.setHoverable(
     { chain: data.chain_id, resi: data.first_shell.pdb_res },
     true,
-    () => showFirstShellInspector(state.inspectorEl, data.first_shell),
+    () => showFirstShellInspector(state.inspectorEl, activeFsSite, data.first_shell),
     () => showDefaultFocusedInspector(state, state.pendingData || data)
   );
   viewer.addLabel(`1st-shell: ${data.first_shell.label}`, {
@@ -1152,6 +1333,7 @@ function applyScene(state, data) {
 
   viewer.render();
 
+  const nFirst = data.show_all_first_shell && data.first_shell_sites ? data.first_shell_sites.length : 1;
   const nSites = data.second_shell_sites ? data.second_shell_sites.length : 0;
   const nAdvSites = data.second_shell_sites
     ? data.second_shell_sites.filter((s) => (s.n_advantageous || 0) > 0).length
@@ -1160,7 +1342,7 @@ function applyScene(state, data) {
   const cmpNote = nCmp > 0 ? ` • +${nCmp} compared` : "";
   if (state.statusEl) {
     state.statusEl.classList.remove("fp-error");
-    state.statusEl.textContent = `${data.pdb_name} • ${nSites} alterable site${nSites === 1 ? "" : "s"} (${nAdvSites} beneficial)${cmpNote} • hover for mutations`;
+    state.statusEl.textContent = `${data.pdb_name} • ${nFirst} 1st-shell • ${nSites} 2nd-shell (${nAdvSites} beneficial)${cmpNote}`;
   }
 }
 
@@ -1256,12 +1438,16 @@ def render_persistent_mol3d_viewer(
     *,
     key: str = "mol3d_viewer",
     on_clicked_pos_b_change: Optional[Callable[..., None]] = None,
+    on_clicked_first_shell_mut_change: Optional[Callable[..., None]] = None,
 ) -> Any:
     """Mount or update the persistent 3Dmol.js viewer in place."""
     if on_clicked_pos_b_change is None:
         on_clicked_pos_b_change = lambda: None
+    if on_clicked_first_shell_mut_change is None:
+        on_clicked_first_shell_mut_change = lambda: None
     return _PERSISTENT_MOL_VIEWER(
         key=key,
         data=payload,
         on_clicked_pos_b_change=on_clicked_pos_b_change,
+        on_clicked_first_shell_mut_change=on_clicked_first_shell_mut_change,
     )

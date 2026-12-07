@@ -48,6 +48,7 @@ from app.mol3d_viewer import (
     build_viewer_payload,
     load_pdb_structure_cache,
     render_persistent_mol3d_viewer,
+    summarize_first_shell_sites,
     summarize_second_shell_sites,
 )
 from src.data_utils import (
@@ -348,6 +349,13 @@ def cached_ctxm14_substrate_comparison(
 
 
 @st.cache_data(max_entries=16, show_spinner=False)
+def cached_first_shell_sites(dataset_key: str) -> List[Dict[str, Any]]:
+    """Cache summary of all 1st-shell residue positions and their deleterious mutations."""
+    df = load_dataset(dataset_key)
+    return summarize_first_shell_sites(df)
+
+
+@st.cache_data(max_entries=16, show_spinner=False)
 def get_dataset_shell_positions(dataset_key: str) -> Tuple[List[int], List[int]]:
     """Return sorted unique 1st-shell and 2nd-shell DMS positions for optional 3D shell overlay."""
     df = load_dataset(dataset_key)
@@ -554,6 +562,26 @@ def render_candidates_and_viewer(
                 best_idx = pos_b_to_best_idx[pb]
                 st.session_state["focused_cand_idx"] = best_idx
                 st.session_state["focus_cand_select"] = best_idx
+
+    def _on_3d_first_shell_click() -> None:
+        viewer_state = st.session_state.get("mol3d_viewer")
+        clicked_mut = None
+        if isinstance(viewer_state, dict):
+            clicked_mut = viewer_state.get("clicked_first_shell_mut")
+        elif viewer_state is not None:
+            clicked_mut = getattr(viewer_state, "clicked_first_shell_mut", None)
+        if clicked_mut:
+            target_mut = str(clicked_mut)
+            # Ensure the clicked 1st-shell mutant is visible even if it has 0 known 2nd-shell rescues
+            fs_sites = cached_first_shell_sites(dataset_key)
+            has_rescue = any(
+                any(m["mut"] == target_mut and int(m["n_2nd_rescues"]) > 0 for m in s["top_deleterious"])
+                for s in fs_sites
+            )
+            if not has_rescue and st.session_state.get("only_rescued", True):
+                st.session_state["only_rescued"] = False
+            st.session_state["mut"] = target_mut
+            st.rerun(scope="app")
 
     # Card 1 (Full-width): Alterable 2nd-shell residue sites / All mutations table
     with st.container(border=True):
@@ -776,6 +804,11 @@ def render_candidates_and_viewer(
         with ctrl_actions:
             with st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="bottom"):
                 with st.popover("Overlays", icon=":material/tune:"):
+                    show_all_first_shell = st.toggle(
+                        "Show all 1st-shell AAs",
+                        value=True,
+                        key="show_all_first_shell",
+                    )
                     show_all_labels = st.toggle(
                         "Show all site labels",
                         value=True,
@@ -819,6 +852,7 @@ def render_candidates_and_viewer(
         pdb_path = get_viewer_pdb_path(dataset_key)
         lig_cfg = CTXM14_LIGAND_VIEWER_CFG.get(dataset_key)
         first_shells, second_shells = get_dataset_shell_positions(dataset_key)
+        first_shell_summaries = cached_first_shell_sites(dataset_key)
 
         if is_site_mode:
             focused_pos_b = int(top_sites_df.iloc[focused_idx]["pos_b"])
@@ -843,6 +877,8 @@ def render_candidates_and_viewer(
                 substrate_class_by_pos=substrate_class_by_pos,
                 all_first_shell_dms=first_shells,
                 all_second_shell_dms=second_shells,
+                first_shell_site_summaries=first_shell_summaries,
+                show_all_first_shell=show_all_first_shell,
                 show_all_labels=show_all_labels,
                 show_all_distances=show_all_distances,
                 show_surface=show_surface,
@@ -870,6 +906,8 @@ def render_candidates_and_viewer(
                 substrate_class_by_pos=substrate_class_by_pos,
                 all_first_shell_dms=first_shells,
                 all_second_shell_dms=second_shells,
+                first_shell_site_summaries=first_shell_summaries,
+                show_all_first_shell=show_all_first_shell,
                 show_all_labels=show_all_labels,
                 show_all_distances=show_all_distances,
                 show_surface=show_surface,
@@ -882,12 +920,14 @@ def render_candidates_and_viewer(
             payload,
             key="mol3d_viewer",
             on_clicked_pos_b_change=_on_3d_residue_click,
+            on_clicked_first_shell_mut_change=_on_3d_first_shell_click,
         )
 
         pdb_name = pdb_path.name
+        n_first_sites = len(payload["first_shell_sites"])
         n_unique_sites = len(payload["second_shell_sites"])
         mode_note = {
-            "rank": "**Bright green** = focused | **Gold** = compared | **Mint/teal** = beneficial sites | **Slate** = neutral sites",
+            "rank": "**Bright green** = focused 2nd-shell | **Gold** = compared | **Mint/teal** = beneficial 2nd-shell | **Slate** = neutral",
             "epistasis": (
                 f"**Color ramp (indigo → teal → emerald → gold)** = best Pred Δ_epi "
                 f"({payload['epi_range'][0]:+.2f} to {payload['epi_range'][1]:+.2f})"
@@ -901,8 +941,9 @@ def render_candidates_and_viewer(
             "gb1": "**Blue** ribbon = IgG-Fc partner chain (Chain A).",
         }[dataset_key]
         st.caption(
-            f"PDB `{pdb_name}` ({n_unique_sites} alterable 2nd-shell site(s)) | **Hover any highlighted residue** to preview advantageous mutations on the right | "
-            f"**Red** = 1st-shell `{mut_a_label}` | {mode_note} (`★` = true rescue) | {context_note}"
+            f"PDB `{pdb_name}` ({n_first_sites} 1st-shell & {n_unique_sites} 2nd-shell sites) | "
+            f"**Red** = active 1st-shell `{mut_a_label}` | **Coral** = all other 1st-shell AAs (hover for deleterious muts, click to switch query) | "
+            f"{mode_note} (`★` = true rescue) | {context_note}"
         )
 
     # Fragment-synced Deep-Dive Analytics row (tracks focused 2nd-shell position immediately)

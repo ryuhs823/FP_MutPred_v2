@@ -350,6 +350,8 @@ def test_streamlit_demo_headless_smoke() -> None:
     assert not at.exception, f"Error switching color_mode to epistasis: {at.exception}"
 
     for toggle_key, val in [
+        ("show_all_first_shell", False),
+        ("show_all_first_shell", True),
         ("show_all_labels", False),
         ("show_all_distances", True),
         ("show_surface", True),
@@ -413,6 +415,8 @@ def test_mol3d_viewer_payload_simultaneous_residues() -> None:
     assert len(amp_sites) == amp_ranked["pos_b"].nunique() == 3
     assert int(amp_sites.loc[amp_sites["pos_b"] == 106, "n_advantageous"].iloc[0]) > 5
 
+    amp_fs_summaries = demo.cached_first_shell_sites("ctxm14_amp")
+    assert len(amp_fs_summaries) == 12
     amp_payload = build_viewer_payload(
         dataset_key="ctxm14_amp",
         top_df=amp_ranked.head(10),
@@ -425,8 +429,13 @@ def test_mol3d_viewer_payload_simultaneous_residues() -> None:
         full_ranked_df=amp_ranked,
         display_pos_b=amp_sites["pos_b"].tolist(),
         focused_pos_b_override=106,
+        first_shell_site_summaries=amp_fs_summaries,
+        show_all_first_shell=True,
         ligand_cfg=demo.CTXM14_LIGAND_VIEWER_CFG["ctxm14_amp"],
     )
+    assert len(amp_payload["first_shell_sites"]) == 12
+    assert sum(1 for s in amp_payload["first_shell_sites"] if s["is_active"]) == 1
+    assert any(s["pos_a"] == 105 and s["is_active"] for s in amp_payload["first_shell_sites"])
     site_106 = next(s for s in amp_payload["second_shell_sites"] if s["pos_b"] == 106)
     assert len(site_106["hover_muts"]) >= 5
     assert all("fitness_gain" in m and "pred_delta_epi" in m for m in site_106["hover_muts"])
