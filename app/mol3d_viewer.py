@@ -530,8 +530,8 @@ _VIEWER_CSS = """
   border-color: rgba(255, 138, 128, 0.5);
 }
 .fp-mol-viewer-shell .fp-mol-inspector {
-  flex: 0 0 248px;
-  width: 248px;
+  flex: 0 0 295px;
+  width: 295px;
   height: 100%;
   overflow-y: auto;
   border-left: 2px solid rgba(148, 163, 184, 0.24);
