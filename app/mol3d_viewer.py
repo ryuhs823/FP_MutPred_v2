@@ -477,109 +477,33 @@ def build_viewer_payload(
 
 _VIEWER_HTML = """
 <div class="fp-mol-viewer-shell">
-  <div class="fp-mol-canvas" role="img" aria-label="Interactive 3D wild-type protein structure viewer"></div>
-  <div class="fp-mol-hover-card" hidden></div>
-  <div class="fp-mol-status" aria-live="polite">Loading 3D structure...</div>
+  <div class="fp-mol-stage">
+    <div class="fp-mol-canvas" role="img" aria-label="Interactive 3D wild-type protein structure viewer"></div>
+    <div class="fp-mol-status" aria-live="polite">Loading 3D structure...</div>
+  </div>
+  <div class="fp-mol-inspector" aria-live="polite"></div>
 </div>
 """
 
 _VIEWER_CSS = """
 .fp-mol-viewer-shell {
-  position: relative;
   width: 100%;
-  height: 465px;
   background: #0e1117;
   border-radius: 8px;
   border: 1px solid rgba(255, 255, 255, 0.14);
   overflow: hidden;
   box-sizing: border-box;
+  font-family: var(--st-font, system-ui, -apple-system, sans-serif);
+}
+.fp-mol-viewer-shell .fp-mol-stage {
+  position: relative;
+  width: 100%;
+  height: 430px;
 }
 .fp-mol-viewer-shell .fp-mol-canvas {
   position: relative;
   width: 100%;
   height: 100%;
-}
-.fp-mol-viewer-shell .fp-mol-hover-card {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  z-index: 25;
-  width: 288px;
-  max-width: calc(100% - 20px);
-  padding: 9px 11px;
-  border-radius: 7px;
-  font-family: var(--st-font, system-ui, -apple-system, sans-serif);
-  font-size: 11.5px;
-  line-height: 1.38;
-  color: #f1f5f9;
-  background: rgba(11, 17, 32, 0.94);
-  border: 1px solid rgba(105, 240, 174, 0.42);
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.48);
-  pointer-events: none;
-}
-.fp-mol-viewer-shell .fp-mol-hover-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 8px;
-  margin-bottom: 3px;
-}
-.fp-mol-viewer-shell .fp-mol-hover-title {
-  font-weight: 700;
-  font-size: 12.5px;
-  color: #69f0ae;
-}
-.fp-mol-viewer-shell .fp-mol-hover-title.fp-first-shell {
-  color: #ff6b6b;
-}
-.fp-mol-viewer-shell .fp-mol-hover-dist {
-  font-size: 11px;
-  color: #94a3b8;
-  white-space: nowrap;
-}
-.fp-mol-viewer-shell .fp-mol-hover-sub {
-  font-size: 11px;
-  color: #cbd5e1;
-  margin-bottom: 6px;
-}
-.fp-mol-viewer-shell .fp-mol-hover-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-variant-numeric: tabular-nums;
-  margin-bottom: 5px;
-}
-.fp-mol-viewer-shell .fp-mol-hover-table th {
-  text-align: left;
-  font-size: 10px;
-  font-weight: 600;
-  color: #94a3b8;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.25);
-  padding: 2px 3px 3px 0;
-}
-.fp-mol-viewer-shell .fp-mol-hover-table td {
-  font-size: 11px;
-  padding: 2px 3px 2px 0;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.10);
-}
-.fp-mol-viewer-shell .fp-mol-hover-table td.fp-num,
-.fp-mol-viewer-shell .fp-mol-hover-table th.fp-num {
-  text-align: right;
-}
-.fp-mol-viewer-shell .fp-pos-val {
-  color: #69f0ae;
-  font-weight: 600;
-}
-.fp-mol-viewer-shell .fp-neg-val {
-  color: #94a3b8;
-}
-.fp-mol-viewer-shell .fp-star-badge {
-  color: #fbbf24;
-  font-weight: 700;
-}
-.fp-mol-viewer-shell .fp-mol-hover-foot {
-  font-size: 10.5px;
-  color: #94a3b8;
-  margin-top: 3px;
 }
 .fp-mol-viewer-shell .fp-mol-status {
   position: absolute;
@@ -588,7 +512,6 @@ _VIEWER_CSS = """
   z-index: 20;
   padding: 3px 8px;
   border-radius: 4px;
-  font-family: var(--st-font, system-ui, -apple-system, sans-serif);
   font-size: 11px;
   line-height: 1.3;
   color: #cfd8dc;
@@ -600,6 +523,119 @@ _VIEWER_CSS = """
   color: #ffcdd2;
   background: rgba(183, 28, 28, 0.88);
   border-color: rgba(255, 138, 128, 0.5);
+}
+.fp-mol-viewer-shell .fp-mol-inspector {
+  border-top: 1px solid rgba(148, 163, 184, 0.22);
+  background: #111827;
+  color: #f1f5f9;
+  padding: 10px 12px;
+  min-height: 152px;
+  box-sizing: border-box;
+  transition: border-color 120ms ease;
+}
+.fp-mol-viewer-shell .fp-mol-inspector.fp-hover-active {
+  border-top: 2px solid #69f0ae;
+  background: #0f1c2e;
+}
+.fp-mol-viewer-shell .fp-mol-inspector.fp-hover-first {
+  border-top: 2px solid #ff6b6b;
+  background: #23141a;
+}
+.fp-mol-viewer-shell .fp-mol-hover-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+  flex-wrap: wrap;
+}
+.fp-mol-viewer-shell .fp-mol-hover-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.fp-mol-viewer-shell .fp-mol-mode-pill {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(105, 240, 174, 0.16);
+  color: #69f0ae;
+  border: 1px solid rgba(105, 240, 174, 0.35);
+}
+.fp-mol-viewer-shell .fp-mol-mode-pill.fp-pill-focused {
+  background: rgba(96, 165, 250, 0.16);
+  color: #93c5fd;
+  border-color: rgba(96, 165, 250, 0.35);
+}
+.fp-mol-viewer-shell .fp-mol-mode-pill.fp-pill-first {
+  background: rgba(255, 107, 107, 0.18);
+  color: #ff8a80;
+  border-color: rgba(255, 107, 107, 0.4);
+}
+.fp-mol-viewer-shell .fp-mol-hover-title {
+  font-weight: 700;
+  font-size: 13px;
+  color: #f8fafc;
+}
+.fp-mol-viewer-shell .fp-mol-hover-dist {
+  font-size: 11px;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+.fp-mol-viewer-shell .fp-mol-hover-sub {
+  font-size: 11.5px;
+  color: #cbd5e1;
+  margin-bottom: 6px;
+}
+.fp-mol-viewer-shell .fp-mol-mut-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  gap: 5px 8px;
+  margin-bottom: 5px;
+}
+.fp-mol-viewer-shell .fp-mol-mut-chip {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: 5px;
+  background: rgba(30, 41, 59, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.fp-mol-viewer-shell .fp-mol-mut-chip.fp-chip-rescue {
+  border-color: rgba(251, 191, 36, 0.45);
+  background: rgba(66, 32, 6, 0.32);
+}
+.fp-mol-viewer-shell .fp-mol-mut-name {
+  font-weight: 700;
+  color: #f8fafc;
+}
+.fp-mol-viewer-shell .fp-mol-mut-stats {
+  color: #cbd5e1;
+  white-space: nowrap;
+}
+.fp-mol-viewer-shell .fp-pos-val {
+  color: #69f0ae;
+  font-weight: 600;
+}
+.fp-mol-viewer-shell .fp-neg-val {
+  color: #94a3b8;
+}
+.fp-mol-viewer-shell .fp-star-badge {
+  color: #fbbf24;
+  font-weight: 700;
+  margin-left: 3px;
+}
+.fp-mol-viewer-shell .fp-mol-hover-foot {
+  font-size: 10.5px;
+  color: #94a3b8;
+  margin-top: 2px;
 }
 """
 
@@ -684,125 +720,131 @@ function fmtSigned(v, digits = 2) {
   return (n >= 0 ? "+" : "") + n.toFixed(digits);
 }
 
-function showFirstShellHoverCard(hoverEl, fs) {
-  if (!hoverEl || !fs) return;
-  hoverEl.textContent = "";
+function showFirstShellInspector(inspectorEl, fs) {
+  if (!inspectorEl || !fs) return;
+  inspectorEl.classList.remove("fp-hover-active");
+  inspectorEl.classList.add("fp-hover-first");
+  inspectorEl.textContent = "";
 
   const hdr = document.createElement("div");
   hdr.className = "fp-mol-hover-header";
+
+  const titleWrap = document.createElement("div");
+  titleWrap.className = "fp-mol-hover-title-wrap";
+  const pill = document.createElement("span");
+  pill.className = "fp-mol-mode-pill fp-pill-first";
+  pill.textContent = "Hovering 1st-shell";
   const title = document.createElement("div");
-  title.className = "fp-mol-hover-title fp-first-shell";
-  title.textContent = `1st-shell: ${fs.label}`;
+  title.className = "fp-mol-hover-title";
+  title.textContent = fs.label;
+  titleWrap.appendChild(pill);
+  titleWrap.appendChild(title);
+
   const dist = document.createElement("div");
   dist.className = "fp-mol-hover-dist";
-  dist.textContent = `${fs.dist_site_a.toFixed(2)} Å to site`;
-  hdr.appendChild(title);
+  dist.textContent = `${fs.dist_site_a.toFixed(2)} Å to active site / interface`;
+  hdr.appendChild(titleWrap);
   hdr.appendChild(dist);
 
   const sub = document.createElement("div");
   sub.className = "fp-mol-hover-sub";
-  sub.textContent = `Deleterious query mutation • y_A = ${fmtSigned(fs.y_a, 2)} (log10)`;
+  sub.textContent = `Deleterious 1st-shell query mutation • y_A = ${fmtSigned(fs.y_a, 2)} (log10 relative to WT). Hover any teal/green 2nd-shell residue above to inspect its advantageous mutations.`;
 
-  hoverEl.appendChild(hdr);
-  hoverEl.appendChild(sub);
-  hoverEl.hidden = false;
+  inspectorEl.appendChild(hdr);
+  inspectorEl.appendChild(sub);
 }
 
-function showSiteHoverCard(hoverEl, site) {
-  if (!hoverEl || !site) return;
-  hoverEl.textContent = "";
+function showSiteInspector(inspectorEl, site, isHovering) {
+  if (!inspectorEl || !site) return;
+  inspectorEl.classList.remove("fp-hover-first");
+  inspectorEl.classList.toggle("fp-hover-active", Boolean(isHovering));
+  inspectorEl.textContent = "";
 
   const hdr = document.createElement("div");
   hdr.className = "fp-mol-hover-header";
+
+  const titleWrap = document.createElement("div");
+  titleWrap.className = "fp-mol-hover-title-wrap";
+  const pill = document.createElement("span");
+  pill.className = "fp-mol-mode-pill" + (isHovering ? "" : " fp-pill-focused");
+  pill.textContent = isHovering ? "Hovering" : "Focused";
   const title = document.createElement("div");
   title.className = "fp-mol-hover-title";
   title.textContent = `${site.wt_b}${site.pos_b} (Site #${site.site_rank})`;
+  titleWrap.appendChild(pill);
+  titleWrap.appendChild(title);
+
   const dist = document.createElement("div");
   dist.className = "fp-mol-hover-dist";
-  dist.textContent = `Cβ–Cβ ${site.cb_dist.toFixed(2)} Å`;
-  hdr.appendChild(title);
+  dist.textContent = `Cβ–Cβ ${site.cb_dist.toFixed(2)} Å • ${site.n_advantageous}/${site.n_tested} advantageous${site.n_true_rescues > 0 ? ` • ${site.n_true_rescues} ★` : ""}`;
+  hdr.appendChild(titleWrap);
   hdr.appendChild(dist);
 
-  const sub = document.createElement("div");
-  sub.className = "fp-mol-hover-sub";
-  const parts = [`${site.n_advantageous}/${site.n_tested} advantageous`];
-  if (site.n_true_rescues > 0) {
-    parts.push(`${site.n_true_rescues} ★ rescue${site.n_true_rescues === 1 ? "" : "s"}`);
-  }
-  if (site.substrate_class) {
-    parts.push(site.substrate_class);
-  }
-  sub.textContent = parts.join(" • ");
+  inspectorEl.appendChild(hdr);
 
-  hoverEl.appendChild(hdr);
-  hoverEl.appendChild(sub);
+  if (site.substrate_class) {
+    const sub = document.createElement("div");
+    sub.className = "fp-mol-hover-sub";
+    sub.textContent = `CTX-M-14 substrate class: ${site.substrate_class}`;
+    inspectorEl.appendChild(sub);
+  }
 
   const muts = site.hover_muts || [];
   if (muts.length > 0) {
-    const tbl = document.createElement("table");
-    tbl.className = "fp-mol-hover-table";
+    const grid = document.createElement("div");
+    grid.className = "fp-mol-mut-grid";
+    for (const m of muts.slice(0, 6)) {
+      const chip = document.createElement("div");
+      chip.className = "fp-mol-mut-chip" + (m.exp_is_rescue ? " fp-chip-rescue" : "");
 
-    const thead = document.createElement("thead");
-    const hrow = document.createElement("tr");
-    const cols = [
-      { text: "Mutation", cls: "" },
-      { text: "Δ̂_epi", cls: "fp-num" },
-      { text: "Gain vs y_A", cls: "fp-num" },
-      { text: "Hit", cls: "fp-num" },
-    ];
-    for (const c of cols) {
-      const th = document.createElement("th");
-      th.textContent = c.text;
-      if (c.cls) th.className = c.cls;
-      hrow.appendChild(th);
+      const name = document.createElement("span");
+      name.className = "fp-mol-mut-name";
+      name.textContent = m.mut;
+      if (m.exp_is_rescue) {
+        const star = document.createElement("span");
+        star.className = "fp-star-badge";
+        star.textContent = "★";
+        name.appendChild(star);
+      }
+
+      const stats = document.createElement("span");
+      stats.className = "fp-mol-mut-stats";
+      const epiSpan = document.createElement("span");
+      epiSpan.className = m.pred_delta_epi > 0.05 ? "fp-pos-val" : "fp-neg-val";
+      epiSpan.textContent = `Δ ${fmtSigned(m.pred_delta_epi, 2)}`;
+      const sep = document.createTextNode(" | ");
+      const gainSpan = document.createElement("span");
+      gainSpan.className = m.fitness_gain > 0.05 ? "fp-pos-val" : "fp-neg-val";
+      gainSpan.textContent = `↑ ${fmtSigned(m.fitness_gain, 2)}`;
+      stats.appendChild(epiSpan);
+      stats.appendChild(sep);
+      stats.appendChild(gainSpan);
+
+      chip.appendChild(name);
+      chip.appendChild(stats);
+      grid.appendChild(chip);
     }
-    thead.appendChild(hrow);
-    tbl.appendChild(thead);
-
-    const tbody = document.createElement("tbody");
-    for (const m of muts) {
-      const tr = document.createElement("tr");
-
-      const tdMut = document.createElement("td");
-      tdMut.textContent = m.mut;
-      tdMut.style.fontWeight = "600";
-
-      const tdEpi = document.createElement("td");
-      tdEpi.className = "fp-num " + (m.pred_delta_epi > 0.05 ? "fp-pos-val" : "fp-neg-val");
-      tdEpi.textContent = fmtSigned(m.pred_delta_epi, 2);
-
-      const tdGain = document.createElement("td");
-      tdGain.className = "fp-num " + (m.fitness_gain > 0.05 ? "fp-pos-val" : "fp-neg-val");
-      tdGain.textContent = fmtSigned(m.fitness_gain, 2);
-
-      const tdTag = document.createElement("td");
-      tdTag.className = "fp-num" + (m.exp_is_rescue ? " fp-star-badge" : "");
-      tdTag.textContent = m.exp_is_rescue ? "★" : m.is_advantageous ? "↑" : "·";
-
-      tr.appendChild(tdMut);
-      tr.appendChild(tdEpi);
-      tr.appendChild(tdGain);
-      tr.appendChild(tdTag);
-      tbody.appendChild(tr);
-    }
-    tbl.appendChild(tbody);
-    hoverEl.appendChild(tbl);
+    inspectorEl.appendChild(grid);
   }
 
   const foot = document.createElement("div");
   foot.className = "fp-mol-hover-foot";
-  const extra = Math.max(0, (site.n_advantageous || 0) - muts.length);
-  foot.textContent =
-    extra > 0
-      ? `+${extra} more advantageous • Click residue to inspect all ${site.n_tested}`
-      : `Click residue to lock focus & inspect all ${site.n_tested} substitutions`;
-  hoverEl.appendChild(foot);
-  hoverEl.hidden = false;
+  const shown = Math.min(6, muts.length);
+  const extra = Math.max(0, (site.n_advantageous || 0) - shown);
+  const extraTxt = extra > 0 ? `+${extra} more advantageous • ` : "";
+  foot.textContent = isHovering
+    ? `${extraTxt}Δ = Pred Δ_epi, ↑ = Gain vs y_A • Click residue to lock focus`
+    : `${extraTxt}Δ = Pred Δ_epi, ↑ = Gain vs y_A • Hover any highlighted residue above to preview`;
+  inspectorEl.appendChild(foot);
 }
 
-function hideHoverCard(hoverEl) {
-  if (hoverEl) {
-    hoverEl.hidden = true;
+function showDefaultFocusedInspector(state, data) {
+  if (!state.inspectorEl || !data) return;
+  const focusedSite =
+    (data.second_shell_sites || []).find((s) => s.is_focused) ||
+    (data.second_shell_sites || [])[0];
+  if (focusedSite) {
+    showSiteInspector(state.inspectorEl, focusedSite, false);
   }
 }
 
@@ -826,7 +868,7 @@ function applyScene(state, data) {
     viewer.setClickable({}, false);
     viewer.setHoverable({}, false);
   }
-  hideHoverCard(state.hoverEl);
+  showDefaultFocusedInspector(state, data);
 
   // Base ribbon style
   viewer.setStyle({}, {});
@@ -946,8 +988,8 @@ function applyScene(state, data) {
     viewer.setHoverable(
       { chain: data.chain_id, resi: site.pdb_res },
       true,
-      () => showSiteHoverCard(state.hoverEl, site),
-      () => hideHoverCard(state.hoverEl)
+      () => showSiteInspector(state.inspectorEl, site, true),
+      () => showDefaultFocusedInspector(state, state.pendingData || data)
     );
   }
 
@@ -1039,8 +1081,8 @@ function applyScene(state, data) {
   viewer.setHoverable(
     { chain: data.chain_id, resi: data.first_shell.pdb_res },
     true,
-    () => showFirstShellHoverCard(state.hoverEl, data.first_shell),
-    () => hideHoverCard(state.hoverEl)
+    () => showFirstShellInspector(state.inspectorEl, data.first_shell),
+    () => showDefaultFocusedInspector(state, state.pendingData || data)
   );
   viewer.addLabel(`1st-shell: ${data.first_shell.label}`, {
     position: { x: ax, y: ay, z: az },
@@ -1100,7 +1142,7 @@ export default function (component) {
   const { data, parentElement, setTriggerValue } = component;
   const canvasEl = parentElement.querySelector(".fp-mol-canvas");
   const statusEl = parentElement.querySelector(".fp-mol-status");
-  const hoverEl = parentElement.querySelector(".fp-mol-hover-card");
+  const inspectorEl = parentElement.querySelector(".fp-mol-inspector");
   if (!canvasEl) return;
 
   let state = INSTANCES.get(parentElement);
@@ -1113,7 +1155,7 @@ export default function (component) {
       pendingData: data,
       setTriggerValue,
       statusEl,
-      hoverEl,
+      inspectorEl,
       disposed: false,
       resizeObserver: null,
     };
@@ -1147,7 +1189,7 @@ export default function (component) {
     state.pendingData = data;
     state.setTriggerValue = setTriggerValue;
     state.statusEl = statusEl;
-    state.hoverEl = hoverEl;
+    state.inspectorEl = inspectorEl;
     if (state.viewer) {
       applyScene(state, data);
     }
