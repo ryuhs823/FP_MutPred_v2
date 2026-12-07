@@ -513,6 +513,13 @@ def render_candidates_and_viewer(
     ranked_df: pd.DataFrame,
     top_df: pd.DataFrame,
     top_k: int,
+    table_header_slot: Any,
+    table_group_slot: Any,
+    table_export_slot: Any,
+    table_body_slot: Any,
+    focus_select_slot: Any,
+    viewer_body_slot: Any,
+    charts_slot: Any,
     substrate_class_by_pos: Optional[Dict[int, str]] = None,
 ) -> None:
     """Interactive site/mutation table, persistent multi-residue 3D viewer, and per-site analytics."""
@@ -585,21 +592,48 @@ def render_candidates_and_viewer(
             st.session_state["mut"] = target_mut
             st.rerun(scope="app")
 
-    # Card 1 (Full-width): Alterable 2nd-shell residue sites / All mutations table
-    with st.container(border=True):
+    # Candidate Table Card: Grouping toggle, header, CSV export, and selectable dataframe
+    with table_group_slot:
+        chosen_mode = st.segmented_control(
+            "Grouping",
+            options=["by_site", "all_muts"],
+            default="by_site",
+            format_func=lambda v: {"by_site": "By residue site", "all_muts": "All mutations"}[v],
+            key="table_view_mode",
+        )
+
+    # If user just toggled grouping in this run, sync active_df immediately
+    effective_mode = chosen_mode or "by_site"
+    if effective_mode != view_mode:
+        view_mode = effective_mode
+        is_site_mode = view_mode == "by_site" and not top_sites_df.empty
+        active_df = top_sites_df if is_site_mode else top_df
+        st.session_state["viewer_ctx_key"] = (
+            dataset_key,
+            model_key,
+            int(pos_a),
+            str(mut_a),
+            int(top_k),
+            view_mode,
+        )
+        st.session_state["focused_cand_idx"] = 0
+        st.session_state["focus_cand_select"] = 0
+        st.session_state["compared_cand_indices"] = []
+        st.session_state["prev_table_rows"] = []
+        pos_b_to_best_idx = {}
+        for row_idx, row in active_df.iterrows():
+            pb = int(row["pos_b"])
+            if pb not in pos_b_to_best_idx:
+                pos_b_to_best_idx[pb] = int(row_idx)
+
+    with table_header_slot:
         if is_site_mode:
             st.subheader(f"Alterable 2nd-shell residue sites for {mut_a_label}")
         else:
             st.subheader(f"Top-{top_k} predicted 2nd-shell mutations for {mut_a_label}")
 
-        with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="bottom"):
-            chosen_mode = st.segmented_control(
-                "Grouping",
-                options=["by_site", "all_muts"],
-                default="by_site",
-                format_func=lambda v: {"by_site": "By residue site", "all_muts": "All mutations"}[v],
-                key="table_view_mode",
-            )
+    with table_export_slot:
+        with st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="bottom"):
             dl_df = top_sites_df if is_site_mode else top_df
             dl_suffix = "sites" if is_site_mode else f"top{top_k}_rescues"
             st.download_button(
@@ -612,30 +646,7 @@ def render_candidates_and_viewer(
                 key="download_candidates_csv",
             )
 
-        # If user just toggled grouping in this run, sync active_df immediately
-        effective_mode = chosen_mode or "by_site"
-        if effective_mode != view_mode:
-            view_mode = effective_mode
-            is_site_mode = view_mode == "by_site" and not top_sites_df.empty
-            active_df = top_sites_df if is_site_mode else top_df
-            st.session_state["viewer_ctx_key"] = (
-                dataset_key,
-                model_key,
-                int(pos_a),
-                str(mut_a),
-                int(top_k),
-                view_mode,
-            )
-            st.session_state["focused_cand_idx"] = 0
-            st.session_state["focus_cand_select"] = 0
-            st.session_state["compared_cand_indices"] = []
-            st.session_state["prev_table_rows"] = []
-            pos_b_to_best_idx = {}
-            for row_idx, row in active_df.iterrows():
-                pb = int(row["pos_b"])
-                if pb not in pos_b_to_best_idx:
-                    pos_b_to_best_idx[pb] = int(row_idx)
-
+    with table_body_slot:
         if is_site_mode:
             st.caption(
                 "One row per unique 2nd-shell position (no duplicate AAs). Select one row to focus in 3D, "
@@ -646,8 +657,8 @@ def render_candidates_and_viewer(
                     "site_rank",
                     "site_label",
                     "best_mut",
-                    "best_pred_delta_epi",
                     "best_gain_vs_ya",
+                    "best_pred_delta_epi",
                     "adv_ratio_label",
                     "top_beneficial_aas",
                     "cb_dist_A",
@@ -658,16 +669,24 @@ def render_candidates_and_viewer(
                     "site_rank": "Rank",
                     "site_label": "Site",
                     "best_mut": "Best Mut",
+                    "best_gain_vs_ya": "Best Gain",
                     "best_pred_delta_epi": "Best Δ_epi",
-                    "best_gain_vs_ya": "Gain vs y_A",
                     "adv_ratio_label": "Adv. Muts",
                     "top_beneficial_aas": "Beneficial AAs",
                     "cb_dist_A": "Cβ–Cβ (Å)",
                     "n_true_rescues": "True Rescues",
                 }
             )
+            theme_type = getattr(getattr(st.context, "theme", None), "type", None) or "dark"
+            primary_bg = (
+                "rgba(37, 99, 235, 0.08)" if theme_type == "light" else "rgba(59, 130, 246, 0.14)"
+            )
+            site_styled = site_disp.style.set_properties(
+                subset=["Rank", "Site", "Best Mut", "Best Gain"],
+                **{"background-color": primary_bg},
+            )
             table_event = st.dataframe(
-                site_disp,
+                site_styled,
                 key="candidate_table_sites",
                 on_select="rerun",
                 selection_mode="multi-row",
@@ -675,12 +694,18 @@ def render_candidates_and_viewer(
                 hide_index=True,
                 alt=(
                     f"Alterable second-shell residue sites for {mut_a_label} in "
-                    f"{DATASET_DISPLAY[dataset_key]}, showing advantageous mutation counts and best epistasis"
+                    f"{DATASET_DISPLAY[dataset_key]}, ranked by predicted fitness gain with advantageous mutation counts"
                 ),
                 column_config={
-                    "Rank": st.column_config.NumberColumn(format="%d"),
+                    "Rank": st.column_config.NumberColumn(format="%d", pinned=True),
+                    "Site": st.column_config.TextColumn(pinned=True),
+                    "Best Mut": st.column_config.TextColumn(pinned=True),
+                    "Best Gain": st.column_config.NumberColumn(
+                        format="%+.3f",
+                        pinned=True,
+                        help="Predicted fitness gain over the deleterious 1st-shell mutant (ŷ_AB − y_A); determines Rank.",
+                    ),
                     "Best Δ_epi": st.column_config.NumberColumn(format="%+.3f"),
-                    "Gain vs y_A": st.column_config.NumberColumn(format="%+.3f"),
                     "Cβ–Cβ (Å)": st.column_config.NumberColumn(format="%.2f"),
                     "True Rescues": st.column_config.NumberColumn(format="%d"),
                 },
@@ -751,49 +776,47 @@ def render_candidates_and_viewer(
             else:
                 st.session_state["compared_cand_indices"] = []
 
-    # Card 2 (Full-width): Persistent 3D Wild-Type Structure Viewer + Side-by-Side Mutation Inspector
-    with st.container(border=True):
-        st.subheader("3D wild-type structure viewer & residue mutation inspector")
+    # Card 2 (Full-width): Focused 2nd-shell selector + 3D viewer controls & canvas
+    color_options = ["rank", "epistasis", "substrate"] if protein == "ctxm14" else ["rank", "epistasis"]
+    color_labels = {"rank": "Rank", "epistasis": "Pred Δ_epi", "substrate": "Substrate"}
+    if (
+        "viewer_color_mode" in st.session_state
+        and st.session_state["viewer_color_mode"] not in color_options
+    ):
+        del st.session_state["viewer_color_mode"]
 
-        color_options = ["rank", "epistasis", "substrate"] if protein == "ctxm14" else ["rank", "epistasis"]
-        color_labels = {"rank": "Rank", "epistasis": "Pred Δ_epi", "substrate": "Substrate"}
-        if (
-            "viewer_color_mode" in st.session_state
-            and st.session_state["viewer_color_mode"] not in color_options
-        ):
-            del st.session_state["viewer_color_mode"]
+    with focus_select_slot:
+        cur_sel = max(0, min(int(st.session_state["focus_cand_select"]), len(active_df) - 1))
+        if st.session_state["focus_cand_select"] != cur_sel:
+            st.session_state["focus_cand_select"] = cur_sel
 
-        ctrl_select, ctrl_color, ctrl_actions = st.columns([2.0, 1.55, 1.45], vertical_alignment="bottom")
-        with ctrl_select:
-            cur_sel = max(0, min(int(st.session_state["focus_cand_select"]), len(active_df) - 1))
-            if st.session_state["focus_cand_select"] != cur_sel:
-                st.session_state["focus_cand_select"] = cur_sel
+        if is_site_mode:
+            st.selectbox(
+                "Focused 2nd-shell residue site",
+                options=list(range(len(top_sites_df))),
+                key="focus_cand_select",
+                on_change=_on_focus_select_change,
+                format_func=lambda i: (
+                    f"Site #{int(top_sites_df.iloc[i]['site_rank'])}: {top_sites_df.iloc[i]['site_label']} — "
+                    f"{top_sites_df.iloc[i]['adv_ratio_label']} advantageous "
+                    f"(best {top_sites_df.iloc[i]['best_mut']}, Δ̂_epi={float(top_sites_df.iloc[i]['best_pred_delta_epi']):+.2f})"
+                ),
+            )
+        else:
+            st.selectbox(
+                "Focused 2nd-shell candidate",
+                options=list(range(len(top_df))),
+                key="focus_cand_select",
+                on_change=_on_focus_select_change,
+                format_func=lambda i: (
+                    f"Rank #{int(top_df.iloc[i]['rank'])}: {top_df.iloc[i]['rescue_mut']} "
+                    f"(Cβ–Cβ {float(top_df.iloc[i]['cb_dist_A']):.2f} Å, "
+                    f"Δ̂_epi={float(top_df.iloc[i]['pred_delta_epi']):+.2f})"
+                ),
+            )
 
-            if is_site_mode:
-                st.selectbox(
-                    "Focused 2nd-shell residue site",
-                    options=list(range(len(top_sites_df))),
-                    key="focus_cand_select",
-                    on_change=_on_focus_select_change,
-                    format_func=lambda i: (
-                        f"Site #{int(top_sites_df.iloc[i]['site_rank'])}: {top_sites_df.iloc[i]['site_label']} — "
-                        f"{top_sites_df.iloc[i]['adv_ratio_label']} advantageous "
-                        f"(best {top_sites_df.iloc[i]['best_mut']}, Δ̂_epi={float(top_sites_df.iloc[i]['best_pred_delta_epi']):+.2f})"
-                    ),
-                )
-            else:
-                st.selectbox(
-                    "Focused 2nd-shell candidate",
-                    options=list(range(len(top_df))),
-                    key="focus_cand_select",
-                    on_change=_on_focus_select_change,
-                    format_func=lambda i: (
-                        f"Rank #{int(top_df.iloc[i]['rank'])}: {top_df.iloc[i]['rescue_mut']} "
-                        f"(Cβ–Cβ {float(top_df.iloc[i]['cb_dist_A']):.2f} Å, "
-                        f"Δ̂_epi={float(top_df.iloc[i]['pred_delta_epi']):+.2f})"
-                    ),
-                )
-        with ctrl_color:
+    with viewer_body_slot:
+        with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="bottom"):
             color_mode = st.segmented_control(
                 "Color 2nd-shell by",
                 options=color_options,
@@ -803,8 +826,8 @@ def render_candidates_and_viewer(
             )
             if color_mode is None:
                 color_mode = "rank"
-        with ctrl_actions:
-            with st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="bottom"):
+
+            with st.container(horizontal=True, vertical_alignment="bottom", width="content"):
                 with st.popover("Overlays", icon=":material/tune:"):
                     show_all_first_shell = st.toggle(
                         "Show all 1st-shell AAs",
@@ -950,83 +973,84 @@ def render_candidates_and_viewer(
         )
 
     # Fragment-synced Deep-Dive Analytics row (tracks focused 2nd-shell position immediately)
-    col_aa, col_cmp = st.columns(2)
+    with charts_slot:
+        col_aa, col_cmp = st.columns(2)
 
-    with col_aa:
-        with st.container(border=True):
-            st.subheader(f"Amino-acid substitution profile at 2nd-shell site {focused_wt_b}{focused_pos_b}")
-            st.caption(
-                f"All tested mutations at {focused_wt_b}{focused_pos_b} paired with {mut_a_label}, sorted by predicted Δ_epi."
-            )
-            aa_opt, aa_df = build_position_aa_profile_option(ranked_df, pos_b=focused_pos_b)
-            st.echarts_chart(
-                aa_opt,
-                height=310,
-                key="aa_profile_chart",
-                alt=(
-                    f"Predicted versus experimental epistasis across amino-acid substitutions "
-                    f"at second-shell site {focused_wt_b}{focused_pos_b} paired with {mut_a_label}"
-                ),
-            )
-
-    with col_cmp:
-        with st.container(border=True):
-            st.subheader(f"Model agreement: PyTorch vs. LightGBM vs. Additive ({mut_a_label})")
-            cmp_all = cached_model_agreement(dataset_key, pos_a=pos_a, mut_a=mut_a)
-            if not cmp_all.empty:
-                cmp_top = cmp_all.head(min(10, top_k))
-                lifted = cmp_all[(cmp_all["exp_is_rescue"] == 1) & (cmp_all["pytorch_gain_vs_add"] > 0)]
+        with col_aa:
+            with st.container(border=True):
+                st.subheader(f"Amino-acid substitution profile at 2nd-shell site {focused_wt_b}{focused_pos_b}")
                 st.caption(
-                    f"Top-{len(cmp_top)} predicted fitness comparison; learned epistasis lifts "
-                    f"{len(lifted)} true rescue(s) above the additive baseline rank."
+                    f"All tested mutations at {focused_wt_b}{focused_pos_b} paired with {mut_a_label}, sorted by predicted Δ_epi."
                 )
+                aa_opt, aa_df = build_position_aa_profile_option(ranked_df, pos_b=focused_pos_b)
                 st.echarts_chart(
-                    build_model_comparison_option(cmp_top),
+                    aa_opt,
                     height=310,
-                    key="model_cmp_chart",
+                    key="aa_profile_chart",
                     alt=(
-                        f"Comparison of PyTorch, LightGBM, Additive, and experimental double-mutant fitness "
-                        f"for top {len(cmp_top)} second-shell candidates of {mut_a_label}"
+                        f"Predicted versus experimental epistasis across amino-acid substitutions "
+                        f"at second-shell site {focused_wt_b}{focused_pos_b} paired with {mut_a_label}"
                     ),
                 )
-                exp_cmp = st.expander("Rank-delta table (PyTorch vs. LightGBM vs. Additive)", on_change="rerun")
-                if exp_cmp.open:
-                    with exp_cmp:
-                        cmp_disp = cmp_top[
-                            [
-                                "rescue_mut",
-                                "pytorch_rank",
-                                "lightgbm_rank",
-                                "additive_rank",
-                                "pytorch_gain_vs_add",
-                                "pytorch_delta_epi",
-                                "exp_is_rescue",
-                            ]
-                        ].rename(
-                            columns={
-                                "rescue_mut": "2nd-Shell Mut",
-                                "pytorch_rank": "PyTorch Rank",
-                                "lightgbm_rank": "LightGBM Rank",
-                                "additive_rank": "Additive Rank",
-                                "pytorch_gain_vs_add": "Rank Gain vs Add.",
-                                "pytorch_delta_epi": "PyTorch Δ_epi",
-                                "exp_is_rescue": "True Rescue",
-                            }
-                        )
-                        cmp_disp["True Rescue"] = cmp_disp["True Rescue"].map({1: "YES", 0: "no"})
-                        st.dataframe(
-                            cmp_disp,
-                            hide_index=True,
-                            width="stretch",
-                            alt=f"Rank comparison across PyTorch, LightGBM, and Additive models for {mut_a_label}",
-                            column_config={
-                                "PyTorch Rank": st.column_config.NumberColumn(format="%d"),
-                                "LightGBM Rank": st.column_config.NumberColumn(format="%d"),
-                                "Additive Rank": st.column_config.NumberColumn(format="%d"),
-                                "Rank Gain vs Add.": st.column_config.NumberColumn(format="%+d"),
-                                "PyTorch Δ_epi": st.column_config.NumberColumn(format="%+.3f"),
-                            },
-                        )
+
+        with col_cmp:
+            with st.container(border=True):
+                st.subheader(f"Model agreement: PyTorch vs. LightGBM vs. Additive ({mut_a_label})")
+                cmp_all = cached_model_agreement(dataset_key, pos_a=pos_a, mut_a=mut_a)
+                if not cmp_all.empty:
+                    cmp_top = cmp_all.head(min(10, top_k))
+                    lifted = cmp_all[(cmp_all["exp_is_rescue"] == 1) & (cmp_all["pytorch_gain_vs_add"] > 0)]
+                    st.caption(
+                        f"Top-{len(cmp_top)} predicted fitness comparison; learned epistasis lifts "
+                        f"{len(lifted)} true rescue(s) above the additive baseline rank."
+                    )
+                    st.echarts_chart(
+                        build_model_comparison_option(cmp_top),
+                        height=310,
+                        key="model_cmp_chart",
+                        alt=(
+                            f"Comparison of PyTorch, LightGBM, Additive, and experimental double-mutant fitness "
+                            f"for top {len(cmp_top)} second-shell candidates of {mut_a_label}"
+                        ),
+                    )
+                    exp_cmp = st.expander("Rank-delta table (PyTorch vs. LightGBM vs. Additive)", on_change="rerun")
+                    if exp_cmp.open:
+                        with exp_cmp:
+                            cmp_disp = cmp_top[
+                                [
+                                    "rescue_mut",
+                                    "pytorch_rank",
+                                    "lightgbm_rank",
+                                    "additive_rank",
+                                    "pytorch_gain_vs_add",
+                                    "pytorch_delta_epi",
+                                    "exp_is_rescue",
+                                ]
+                            ].rename(
+                                columns={
+                                    "rescue_mut": "2nd-Shell Mut",
+                                    "pytorch_rank": "PyTorch Rank",
+                                    "lightgbm_rank": "LightGBM Rank",
+                                    "additive_rank": "Additive Rank",
+                                    "pytorch_gain_vs_add": "Rank Gain vs Add.",
+                                    "pytorch_delta_epi": "PyTorch Δ_epi",
+                                    "exp_is_rescue": "True Rescue",
+                                }
+                            )
+                            cmp_disp["True Rescue"] = cmp_disp["True Rescue"].map({1: "YES", 0: "no"})
+                            st.dataframe(
+                                cmp_disp,
+                                hide_index=True,
+                                width="stretch",
+                                alt=f"Rank comparison across PyTorch, LightGBM, and Additive models for {mut_a_label}",
+                                column_config={
+                                    "PyTorch Rank": st.column_config.NumberColumn(format="%d"),
+                                    "LightGBM Rank": st.column_config.NumberColumn(format="%d"),
+                                    "Additive Rank": st.column_config.NumberColumn(format="%d"),
+                                    "Rank Gain vs Add.": st.column_config.NumberColumn(format="%+d"),
+                                    "PyTorch Δ_epi": st.column_config.NumberColumn(format="%+.3f"),
+                                },
+                            )
 
 
 def render_ctxm14_substrate_section(
@@ -1369,61 +1393,10 @@ def main() -> None:
             key="only_rescued",
             bind="query-params",
         )
-
-        df = load_dataset(dataset_key)
-        mut_options = list_deleterious_first_shell_mutations(
-            df, only_with_2nd_shell_rescues=only_rescued
-        )
-        if not mut_options:
-            mut_options = list_deleterious_first_shell_mutations(
-                df, only_with_2nd_shell_rescues=False
-            )
-
-        mut_by_label: Dict[str, Dict[str, object]] = {str(opt["label"]): opt for opt in mut_options}
-        mut_labels: List[str] = list(mut_by_label.keys())
-
-        default_idx = 0
-        pref = DEFAULT_MUTATION_PREFERENCE.get(dataset_key)
-        if pref is not None:
-            for i, opt in enumerate(mut_options):
-                if (opt["pos_a"], opt["mut_a"]) == pref:
-                    default_idx = i
-                    break
-
-        # If dataset/filter changed and prior mutation isn't in this dataset, clear stale key cleanly
-        if "mut" in st.session_state and st.session_state["mut"] not in mut_by_label:
-            del st.session_state["mut"]
-
-        selected_mut_label = st.selectbox(
-            "Deleterious 1st-shell mutation (y_A < -0.30)",
-            options=mut_labels,
-            index=default_idx,
-            key="mut",
-            bind="query-params",
-            format_func=lambda lbl: (
-                f"{lbl}  (y_A={float(mut_by_label[lbl]['y_a']):.2f} | "
-                f"{int(mut_by_label[lbl]['n_2nd_rescues'])} true 2nd-shell rescues)"
-            ),
-        )
-        selected_opt = mut_by_label[selected_mut_label]
-
-        top_k = st.slider(
-            "Top-K 2nd-shell candidates",
-            min_value=5,
-            max_value=20,
-            value=10,
-            step=1,
-            key="top_k",
-            bind="query-params",
-        )
         st.caption(
-            "Tip: Query selections sync automatically to the URL so you can bookmark or share any case study."
+            "Tip: Select the 1st-shell mutation in the 3D viewer bar and Top-K candidates in the table bar. "
+            "Query selections sync automatically to the URL so you can bookmark or share any case study."
         )
-
-    pos_a = int(selected_opt["pos_a"])
-    wt_a = str(selected_opt["wt_a"])
-    mut_a = str(selected_opt["mut_a"])
-    mut_a_label = str(selected_opt["label"])
 
     tab_rec, tab_bench = st.tabs(
         [
@@ -1435,9 +1408,90 @@ def main() -> None:
 
     if tab_rec.open:
         with tab_rec:
+            df = load_dataset(dataset_key)
+            mut_options = list_deleterious_first_shell_mutations(
+                df, only_with_2nd_shell_rescues=only_rescued
+            )
+            if not mut_options:
+                mut_options = list_deleterious_first_shell_mutations(
+                    df, only_with_2nd_shell_rescues=False
+                )
+
+            mut_by_label: Dict[str, Dict[str, object]] = {str(opt["label"]): opt for opt in mut_options}
+            mut_labels: List[str] = list(mut_by_label.keys())
+
+            default_idx = 0
+            pref = DEFAULT_MUTATION_PREFERENCE.get(dataset_key)
+            if pref is not None:
+                for i, opt in enumerate(mut_options):
+                    if (opt["pos_a"], opt["mut_a"]) == pref:
+                        default_idx = i
+                        break
+
+            # If dataset/filter changed and prior mutation isn't in this dataset, clear stale key cleanly
+            if "mut" in st.session_state and st.session_state["mut"] not in mut_by_label:
+                del st.session_state["mut"]
+
+            # Reserve visual order: KPI summary -> 3D Viewer card -> Candidate table -> Charts -> Substrate shift
+            kpi_slot = st.container()
+            viewer_card = st.container(border=True)
+            table_card = st.container(border=True)
+            charts_slot = st.container()
+            substrate_slot = st.container()
+
+            # 3D Viewer card header: 1st-shell mutation dropdown next to Focused 2nd-shell selector
+            with viewer_card:
+                st.subheader("3D wild-type structure viewer & residue mutation inspector")
+                ctrl_mut, ctrl_focus_col = st.columns([1.0, 1.15], vertical_alignment="bottom")
+                with ctrl_mut:
+                    selected_mut_label = st.selectbox(
+                        "Deleterious 1st-shell mutation (y_A < -0.30)",
+                        options=mut_labels,
+                        index=default_idx,
+                        key="mut",
+                        bind="query-params",
+                        format_func=lambda lbl: (
+                            f"{lbl}  (y_A={float(mut_by_label[lbl]['y_a']):.2f} | "
+                            f"{int(mut_by_label[lbl]['n_2nd_rescues'])} true 2nd-shell rescues)"
+                        ),
+                    )
+                with ctrl_focus_col:
+                    focus_select_slot = st.container()
+
+                viewer_body_slot = st.container()
+
+            # Candidate table card: Grouping toggle beside Top-K slider and right-aligned Export CSV
+            with table_card:
+                table_header_slot = st.container()
+                tbl_grp_col, tbl_topk_col, tbl_exp_col = st.columns(
+                    [1.25, 1.35, 1.0], vertical_alignment="bottom"
+                )
+                with tbl_grp_col:
+                    table_group_slot = st.container()
+                with tbl_topk_col:
+                    top_k = st.slider(
+                        "Top-K 2nd-shell candidates",
+                        min_value=5,
+                        max_value=20,
+                        value=10,
+                        step=1,
+                        key="top_k",
+                        bind="query-params",
+                    )
+                with tbl_exp_col:
+                    table_export_slot = st.container()
+                table_body_slot = st.container()
+
+            selected_opt = mut_by_label[selected_mut_label]
+            pos_a = int(selected_opt["pos_a"])
+            wt_a = str(selected_opt["wt_a"])
+            mut_a = str(selected_opt["mut_a"])
+            mut_a_label = str(selected_opt["label"])
+
             ranked = cached_rank_second_shell_rescues(dataset_key, model_key, pos_a=pos_a, mut_a=mut_a)
             if ranked.empty:
-                st.warning(f"No 2nd-shell partner candidates found for {mut_a_label} in {dataset_key}.")
+                with kpi_slot:
+                    st.warning(f"No 2nd-shell partner candidates found for {mut_a_label} in {dataset_key}.")
                 return
 
             top_df = ranked.head(top_k).copy()
@@ -1445,24 +1499,25 @@ def main() -> None:
             n_true_in_k = int(top_df["exp_is_rescue"].sum())
             top1 = top_df.iloc[0]
 
-            with st.container(border=True):
-                c1, c2, c3, c4 = st.columns(4)
-                c1.metric("1st-shell mutant", mut_a_label, f"y_A = {float(top1['y_a']):.2f} (log10)")
-                c2.metric(
-                    "1st-shell dist. to active site / Fc",
-                    f"{float(top1['dist_site_a_A']):.2f} Å",
-                    "1st shell (<5 Å)",
-                )
-                c3.metric(
-                    "Top-1 predicted 2nd-shell rescue",
-                    str(top1["rescue_mut"]),
-                    f"Δ̂_epi = {float(top1['pred_delta_epi']):+.2f} | ŷ_AB = {float(top1['pred_y_ab']):+.2f}",
-                )
-                c4.metric(
-                    f"Experimental rescues in Top-{top_k}",
-                    f"{n_true_in_k} / {n_true_total}",
-                    f"Hit@{top_k}: {'YES' if n_true_in_k > 0 else 'NO'}" if n_true_total > 0 else "0 true rescues",
-                )
+            with kpi_slot:
+                with st.container(border=True):
+                    c1, c2, c3, c4 = st.columns(4)
+                    c1.metric("1st-shell mutant", mut_a_label, f"y_A = {float(top1['y_a']):.2f} (log10)")
+                    c2.metric(
+                        "1st-shell dist. to active site / Fc",
+                        f"{float(top1['dist_site_a_A']):.2f} Å",
+                        "1st shell (<5 Å)",
+                    )
+                    c3.metric(
+                        "Top-1 predicted 2nd-shell rescue",
+                        str(top1["rescue_mut"]),
+                        f"Δ̂_epi = {float(top1['pred_delta_epi']):+.2f} | ŷ_AB = {float(top1['pred_y_ab']):+.2f}",
+                    )
+                    c4.metric(
+                        f"Experimental rescues in Top-{top_k}",
+                        f"{n_true_in_k} / {n_true_total}",
+                        f"Hit@{top_k}: {'YES' if n_true_in_k > 0 else 'NO'}" if n_true_total > 0 else "0 true rescues",
+                    )
 
             comp_df = (
                 cached_ctxm14_substrate_comparison(pos_a, mut_a, model_key)
@@ -1481,18 +1536,26 @@ def main() -> None:
                 ranked_df=ranked,
                 top_df=top_df,
                 top_k=top_k,
+                table_header_slot=table_header_slot,
+                table_group_slot=table_group_slot,
+                table_export_slot=table_export_slot,
+                table_body_slot=table_body_slot,
+                focus_select_slot=focus_select_slot,
+                viewer_body_slot=viewer_body_slot,
+                charts_slot=charts_slot,
                 substrate_class_by_pos=substrate_class_by_pos,
             )
 
             if DATASET_TO_PROTEIN[dataset_key] == "ctxm14" and not comp_df.empty:
-                render_ctxm14_substrate_section(
-                    pos_a=pos_a,
-                    mut_a=mut_a,
-                    mut_a_label=mut_a_label,
-                    model_key=model_key,
-                    top_k=top_k,
-                    comp_df=comp_df,
-                )
+                with substrate_slot:
+                    render_ctxm14_substrate_section(
+                        pos_a=pos_a,
+                        mut_a=mut_a,
+                        mut_a_label=mut_a_label,
+                        model_key=model_key,
+                        top_k=top_k,
+                        comp_df=comp_df,
+                    )
 
     if tab_bench.open:
         with tab_bench:
