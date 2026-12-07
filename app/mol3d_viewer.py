@@ -487,7 +487,11 @@ _VIEWER_HTML = """
 
 _VIEWER_CSS = """
 .fp-mol-viewer-shell {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
   width: 100%;
+  height: 455px;
   background: #0e1117;
   border-radius: 8px;
   border: 1px solid rgba(255, 255, 255, 0.14);
@@ -497,8 +501,9 @@ _VIEWER_CSS = """
 }
 .fp-mol-viewer-shell .fp-mol-stage {
   position: relative;
-  width: 100%;
-  height: 430px;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
 }
 .fp-mol-viewer-shell .fp-mol-canvas {
   position: relative;
@@ -525,34 +530,39 @@ _VIEWER_CSS = """
   border-color: rgba(255, 138, 128, 0.5);
 }
 .fp-mol-viewer-shell .fp-mol-inspector {
-  border-top: 1px solid rgba(148, 163, 184, 0.22);
+  flex: 0 0 248px;
+  width: 248px;
+  height: 100%;
+  overflow-y: auto;
+  border-left: 2px solid rgba(148, 163, 184, 0.24);
   background: #111827;
   color: #f1f5f9;
-  padding: 10px 12px;
-  min-height: 152px;
+  padding: 10px 11px;
   box-sizing: border-box;
-  transition: border-color 120ms ease;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: border-color 120ms ease, background-color 120ms ease;
 }
 .fp-mol-viewer-shell .fp-mol-inspector.fp-hover-active {
-  border-top: 2px solid #69f0ae;
+  border-left-color: #69f0ae;
   background: #0f1c2e;
 }
 .fp-mol-viewer-shell .fp-mol-inspector.fp-hover-first {
-  border-top: 2px solid #ff6b6b;
+  border-left-color: #ff6b6b;
   background: #23141a;
 }
 .fp-mol-viewer-shell .fp-mol-hover-header {
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 4px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
 }
 .fp-mol-viewer-shell .fp-mol-hover-title-wrap {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 .fp-mol-viewer-shell .fp-mol-mode-pill {
   font-size: 10px;
@@ -583,25 +593,23 @@ _VIEWER_CSS = """
 .fp-mol-viewer-shell .fp-mol-hover-dist {
   font-size: 11px;
   color: #94a3b8;
-  white-space: nowrap;
 }
 .fp-mol-viewer-shell .fp-mol-hover-sub {
-  font-size: 11.5px;
+  font-size: 11px;
   color: #cbd5e1;
-  margin-bottom: 6px;
+  line-height: 1.35;
 }
 .fp-mol-viewer-shell .fp-mol-mut-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
-  gap: 5px 8px;
-  margin-bottom: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
 }
 .fp-mol-viewer-shell .fp-mol-mut-chip {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 6px;
-  padding: 4px 7px;
+  padding: 5px 7px;
   border-radius: 5px;
   background: rgba(30, 41, 59, 0.85);
   border: 1px solid rgba(148, 163, 184, 0.2);
@@ -633,9 +641,27 @@ _VIEWER_CSS = """
   margin-left: 3px;
 }
 .fp-mol-viewer-shell .fp-mol-hover-foot {
+  margin-top: auto;
+  padding-top: 4px;
   font-size: 10.5px;
+  line-height: 1.35;
   color: #94a3b8;
-  margin-top: 2px;
+}
+@media (max-width: 560px) {
+  .fp-mol-viewer-shell {
+    flex-direction: column;
+    height: auto;
+  }
+  .fp-mol-viewer-shell .fp-mol-stage {
+    height: 360px;
+  }
+  .fp-mol-viewer-shell .fp-mol-inspector {
+    flex: none;
+    width: 100%;
+    height: auto;
+    border-left: none;
+    border-top: 2px solid rgba(148, 163, 184, 0.24);
+  }
 }
 """
 
@@ -793,7 +819,7 @@ function showSiteInspector(inspectorEl, site, isHovering) {
   if (muts.length > 0) {
     const grid = document.createElement("div");
     grid.className = "fp-mol-mut-grid";
-    for (const m of muts.slice(0, 6)) {
+    for (const m of muts.slice(0, 7)) {
       const chip = document.createElement("div");
       chip.className = "fp-mol-mut-chip" + (m.exp_is_rescue ? " fp-chip-rescue" : "");
 
@@ -829,12 +855,12 @@ function showSiteInspector(inspectorEl, site, isHovering) {
 
   const foot = document.createElement("div");
   foot.className = "fp-mol-hover-foot";
-  const shown = Math.min(6, muts.length);
+  const shown = Math.min(7, muts.length);
   const extra = Math.max(0, (site.n_advantageous || 0) - shown);
   const extraTxt = extra > 0 ? `+${extra} more advantageous • ` : "";
   foot.textContent = isHovering
     ? `${extraTxt}Δ = Pred Δ_epi, ↑ = Gain vs y_A • Click residue to lock focus`
-    : `${extraTxt}Δ = Pred Δ_epi, ↑ = Gain vs y_A • Hover any highlighted residue above to preview`;
+    : `${extraTxt}Δ = Pred Δ_epi, ↑ = Gain vs y_A • Hover any highlighted residue on the left`;
   inspectorEl.appendChild(foot);
 }
 

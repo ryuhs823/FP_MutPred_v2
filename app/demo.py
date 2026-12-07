@@ -517,7 +517,7 @@ def render_candidates_and_viewer(
     st.session_state.setdefault("compared_cand_indices", [])
     st.session_state.setdefault("prev_table_rows", [])
 
-    col_table, col_3d = st.columns([1.25, 1.0])
+    col_table, col_3d = st.columns([1.0, 1.35])
 
     with col_table:
         with st.container(border=True):
