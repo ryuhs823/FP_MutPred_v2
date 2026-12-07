@@ -585,7 +585,6 @@ _VIEWER_HTML = """
     <div class="fp-mol-zoom-controls">
       <button type="button" class="fp-mol-zbtn fp-zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
       <button type="button" class="fp-mol-zbtn fp-zoom-out" title="Zoom out" aria-label="Zoom out">−</button>
-      <button type="button" class="fp-mol-zbtn fp-wheel-toggle" title="Toggle direct scroll-wheel zoom" aria-pressed="false">Wheel zoom: Off</button>
     </div>
   </div>
   <div class="fp-mol-inspector" aria-live="polite"></div>
@@ -1428,8 +1427,21 @@ export default function (component) {
   const inspectorEl = parentElement.querySelector(".fp-mol-inspector");
   const zoomInBtn = parentElement.querySelector(".fp-zoom-in");
   const zoomOutBtn = parentElement.querySelector(".fp-zoom-out");
-  const wheelToggleBtn = parentElement.querySelector(".fp-wheel-toggle");
   if (!canvasEl || !stageEl) return;
+
+  const CAMERA_Z = 150.0;
+  const MIN_DIST = 12.0;
+  const MAX_DIST = 260.0;
+
+  function applyClampedZoom(viewer, scaleFactor) {
+    if (!viewer) return;
+    const view = viewer.getView();
+    const curDist = Math.max(1.0, CAMERA_Z - view[3]);
+    const nextDist = Math.max(MIN_DIST, Math.min(MAX_DIST, curDist * scaleFactor));
+    view[3] = CAMERA_Z - nextDist;
+    viewer.setView(view);
+    viewer.render();
+  }
 
   let state = INSTANCES.get(parentElement);
   if (!state) {
@@ -1438,9 +1450,6 @@ export default function (component) {
       loadedPdbKey: null,
       lastRecenterSeq: null,
       surfaceActive: false,
-      scrollZoomUnlocked: false,
-      wheelHintTimer: null,
-      baseStatusText: "",
       pendingData: data,
       setTriggerValue,
       stageEl,
@@ -1452,63 +1461,28 @@ export default function (component) {
     };
     INSTANCES.set(parentElement, state);
 
-    // Prevent 3Dmol from hijacking normal page scroll; pinch / Cmd+scroll / Ctrl+scroll still zooms 3D.
+    // Always-on monotonic wheel zoom that bypasses 3Dmol v3's 600*d/(d+600) singularity
     const onWheelCapture = (e) => {
-      const isPinchOrModifier = e.ctrlKey || e.metaKey;
-      if (!state.scrollZoomUnlocked && !isPinchOrModifier) {
-        e.stopPropagation();
-        if (state.statusEl && !state.statusEl.classList.contains("fp-error")) {
-          if (!state.wheelHintTimer) {
-            state.baseStatusText = state.statusEl.textContent || "";
-          } else {
-            clearTimeout(state.wheelHintTimer);
-          }
-          state.statusEl.textContent = "Pinch or hold ⌘/Ctrl + scroll to zoom 3D (or click Wheel zoom)";
-          state.wheelHintTimer = setTimeout(() => {
-            state.wheelHintTimer = null;
-            if (state.statusEl && state.baseStatusText) {
-              state.statusEl.textContent = state.baseStatusText;
-            }
-          }, 1800);
-        }
-        return;
-      }
-      if (isPinchOrModifier && !state.scrollZoomUnlocked) {
-        e.preventDefault();
-        e.stopPropagation();
-        if (state.viewer) {
-          const factor = e.deltaY < 0 ? 1.08 : 0.92;
-          state.viewer.zoom(factor);
-          state.viewer.render();
-        }
-      }
+      e.preventDefault();
+      e.stopPropagation();
+      if (!state.viewer) return;
+      let dy = Number(e.deltaY) || 0;
+      if (e.deltaMode === 1) dy *= 16;
+      else if (e.deltaMode === 2) dy *= 120;
+      if (dy === 0) return;
+      // Smoothly saturated, strictly monotonic zoom factor (never flips sign or resets camera)
+      const step = Math.tanh(dy / 140.0) * 0.16;
+      const scaleFactor = Math.exp(step);
+      applyClampedZoom(state.viewer, scaleFactor);
     };
     state.onWheelCapture = onWheelCapture;
     stageEl.addEventListener("wheel", onWheelCapture, { capture: true, passive: false });
 
     if (zoomInBtn) {
-      zoomInBtn.onclick = () => {
-        if (state.viewer) {
-          state.viewer.zoom(1.18, 160);
-          state.viewer.render();
-        }
-      };
+      zoomInBtn.onclick = () => applyClampedZoom(state.viewer, 0.84);
     }
     if (zoomOutBtn) {
-      zoomOutBtn.onclick = () => {
-        if (state.viewer) {
-          state.viewer.zoom(0.84, 160);
-          state.viewer.render();
-        }
-      };
-    }
-    if (wheelToggleBtn) {
-      wheelToggleBtn.onclick = () => {
-        state.scrollZoomUnlocked = !state.scrollZoomUnlocked;
-        wheelToggleBtn.classList.toggle("fp-active", state.scrollZoomUnlocked);
-        wheelToggleBtn.setAttribute("aria-pressed", String(state.scrollZoomUnlocked));
-        wheelToggleBtn.textContent = state.scrollZoomUnlocked ? "Wheel zoom: On" : "Wheel zoom: Off";
-      };
+      zoomOutBtn.onclick = () => applyClampedZoom(state.viewer, 1.19);
     }
 
     ensure3Dmol()
@@ -1518,6 +1492,9 @@ export default function (component) {
           backgroundColor: "0x0e1117",
           antialias: true,
         });
+        if (typeof state.viewer.setZoomLimits === "function") {
+          state.viewer.setZoomLimits(MIN_DIST, MAX_DIST);
+        }
         if (typeof ResizeObserver !== "undefined") {
           state.resizeObserver = new ResizeObserver(() => {
             if (state.viewer && !state.disposed) {
@@ -1549,9 +1526,6 @@ export default function (component) {
     const current = INSTANCES.get(parentElement);
     if (!current) return;
     current.disposed = true;
-    if (current.wheelHintTimer) {
-      clearTimeout(current.wheelHintTimer);
-    }
     if (current.stageEl && current.onWheelCapture) {
       current.stageEl.removeEventListener("wheel", current.onWheelCapture, { capture: true });
     }
