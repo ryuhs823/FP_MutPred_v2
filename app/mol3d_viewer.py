@@ -582,6 +582,11 @@ _VIEWER_HTML = """
   <div class="fp-mol-stage">
     <div class="fp-mol-canvas" role="img" aria-label="Interactive 3D wild-type protein structure viewer"></div>
     <div class="fp-mol-status" aria-live="polite">Loading 3D structure...</div>
+    <div class="fp-mol-zoom-controls">
+      <button type="button" class="fp-mol-zbtn fp-zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
+      <button type="button" class="fp-mol-zbtn fp-zoom-out" title="Zoom out" aria-label="Zoom out">−</button>
+      <button type="button" class="fp-mol-zbtn fp-wheel-toggle" title="Toggle direct scroll-wheel zoom" aria-pressed="false">Wheel zoom: Off</button>
+    </div>
   </div>
   <div class="fp-mol-inspector" aria-live="polite"></div>
 </div>
@@ -630,6 +635,37 @@ _VIEWER_CSS = """
   color: #ffcdd2;
   background: rgba(183, 28, 28, 0.88);
   border-color: rgba(255, 138, 128, 0.5);
+}
+.fp-mol-viewer-shell .fp-mol-zoom-controls {
+  position: absolute;
+  right: 10px;
+  bottom: 8px;
+  z-index: 22;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.fp-mol-viewer-shell .fp-mol-zbtn {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(15, 23, 42, 0.84);
+  color: #e2e8f0;
+  border-radius: 4px;
+  padding: 3px 7px;
+  font-family: var(--st-font, system-ui, -apple-system, sans-serif);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.25;
+  cursor: pointer;
+}
+.fp-mol-viewer-shell .fp-mol-zbtn:hover {
+  background: rgba(30, 41, 59, 0.95);
+  border-color: rgba(148, 163, 184, 0.45);
+}
+.fp-mol-viewer-shell .fp-mol-zbtn.fp-active {
+  background: rgba(37, 99, 235, 0.85);
+  border-color: rgba(96, 165, 250, 0.7);
+  color: #ffffff;
 }
 .fp-mol-viewer-shell .fp-mol-inspector {
   flex: 0 0 295px;
@@ -1386,10 +1422,14 @@ function applyScene(state, data) {
 
 export default function (component) {
   const { data, parentElement, setTriggerValue } = component;
+  const stageEl = parentElement.querySelector(".fp-mol-stage");
   const canvasEl = parentElement.querySelector(".fp-mol-canvas");
   const statusEl = parentElement.querySelector(".fp-mol-status");
   const inspectorEl = parentElement.querySelector(".fp-mol-inspector");
-  if (!canvasEl) return;
+  const zoomInBtn = parentElement.querySelector(".fp-zoom-in");
+  const zoomOutBtn = parentElement.querySelector(".fp-zoom-out");
+  const wheelToggleBtn = parentElement.querySelector(".fp-wheel-toggle");
+  if (!canvasEl || !stageEl) return;
 
   let state = INSTANCES.get(parentElement);
   if (!state) {
@@ -1398,14 +1438,78 @@ export default function (component) {
       loadedPdbKey: null,
       lastRecenterSeq: null,
       surfaceActive: false,
+      scrollZoomUnlocked: false,
+      wheelHintTimer: null,
+      baseStatusText: "",
       pendingData: data,
       setTriggerValue,
+      stageEl,
       statusEl,
       inspectorEl,
       disposed: false,
       resizeObserver: null,
+      onWheelCapture: null,
     };
     INSTANCES.set(parentElement, state);
+
+    // Prevent 3Dmol from hijacking normal page scroll; pinch / Cmd+scroll / Ctrl+scroll still zooms 3D.
+    const onWheelCapture = (e) => {
+      const isPinchOrModifier = e.ctrlKey || e.metaKey;
+      if (!state.scrollZoomUnlocked && !isPinchOrModifier) {
+        e.stopPropagation();
+        if (state.statusEl && !state.statusEl.classList.contains("fp-error")) {
+          if (!state.wheelHintTimer) {
+            state.baseStatusText = state.statusEl.textContent || "";
+          } else {
+            clearTimeout(state.wheelHintTimer);
+          }
+          state.statusEl.textContent = "Pinch or hold ⌘/Ctrl + scroll to zoom 3D (or click Wheel zoom)";
+          state.wheelHintTimer = setTimeout(() => {
+            state.wheelHintTimer = null;
+            if (state.statusEl && state.baseStatusText) {
+              state.statusEl.textContent = state.baseStatusText;
+            }
+          }, 1800);
+        }
+        return;
+      }
+      if (isPinchOrModifier && !state.scrollZoomUnlocked) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (state.viewer) {
+          const factor = e.deltaY < 0 ? 1.08 : 0.92;
+          state.viewer.zoom(factor);
+          state.viewer.render();
+        }
+      }
+    };
+    state.onWheelCapture = onWheelCapture;
+    stageEl.addEventListener("wheel", onWheelCapture, { capture: true, passive: false });
+
+    if (zoomInBtn) {
+      zoomInBtn.onclick = () => {
+        if (state.viewer) {
+          state.viewer.zoom(1.18, 160);
+          state.viewer.render();
+        }
+      };
+    }
+    if (zoomOutBtn) {
+      zoomOutBtn.onclick = () => {
+        if (state.viewer) {
+          state.viewer.zoom(0.84, 160);
+          state.viewer.render();
+        }
+      };
+    }
+    if (wheelToggleBtn) {
+      wheelToggleBtn.onclick = () => {
+        state.scrollZoomUnlocked = !state.scrollZoomUnlocked;
+        wheelToggleBtn.classList.toggle("fp-active", state.scrollZoomUnlocked);
+        wheelToggleBtn.setAttribute("aria-pressed", String(state.scrollZoomUnlocked));
+        wheelToggleBtn.textContent = state.scrollZoomUnlocked ? "Wheel zoom: On" : "Wheel zoom: Off";
+      };
+    }
 
     ensure3Dmol()
       .then(($3Dmol) => {
@@ -1445,6 +1549,12 @@ export default function (component) {
     const current = INSTANCES.get(parentElement);
     if (!current) return;
     current.disposed = true;
+    if (current.wheelHintTimer) {
+      clearTimeout(current.wheelHintTimer);
+    }
+    if (current.stageEl && current.onWheelCapture) {
+      current.stageEl.removeEventListener("wheel", current.onWheelCapture, { capture: true });
+    }
     if (current.resizeObserver) {
       current.resizeObserver.disconnect();
     }
