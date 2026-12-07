@@ -54,7 +54,6 @@ from app.mol3d_viewer import (
 from src.data_utils import (
     CTXM14_CATALYTIC_POSITIONS,
     TAU_DEL,
-    TAU_RESCUE,
     get_protein_metadata,
 )
 from src.features import FeatureStore
@@ -77,18 +76,6 @@ DATASET_DISPLAY: Dict[str, str] = {
 MODEL_DISPLAY: Dict[str, str] = {
     "pytorch_seq_plus_3d": "PyTorch Pairwise Interaction Net (ESM-2 + 3D Geometry)",
     "lightgbm": "LightGBM Tabular Baseline (AA + Physicochem + 3D)",
-}
-
-PARTNER_SHELL_MODES: Dict[str, Tuple[str, ...]] = {
-    "1st_and_2nd": ("1st", "2nd"),
-    "2nd_only": ("2nd",),
-    "all": ("1st", "2nd", "distal"),
-}
-
-PARTNER_SHELL_LABELS: Dict[str, str] = {
-    "1st_and_2nd": "1st + 2nd",
-    "2nd_only": "2nd only",
-    "all": "All shells",
 }
 
 DEFAULT_MUTATION_PREFERENCE: Dict[str, Tuple[int, str]] = {
@@ -183,100 +170,6 @@ def list_deleterious_first_shell_mutations(
     return rows
 
 
-def rank_partner_rescues(
-    df: pd.DataFrame,
-    store: FeatureStore,
-    model,
-    pos_a: int,
-    mut_a: str,
-    partner_shells: Tuple[str, ...] = ("1st", "2nd"),
-) -> pd.DataFrame:
-    """Rank partner candidates in ``partner_shells`` for deleterious 1st-shell query ``(pos_a, mut_a)``.
-
-    Matches both forward ``(pos_a == query)`` and reversed ``(pos_b == query)`` rows so
-    symmetric ``1st-1st`` pairs where ``partner_pos < query_pos`` are always included, while
-    keeping canonical row orientation for feature extraction and model inference.
-    """
-    shell_set = set(partner_shells)
-    fwd = df[
-        (df["pos_a"] == pos_a)
-        & (df["mut_a"] == mut_a)
-        & (df["shell_a"] == "1st")
-        & (df["shell_b"].isin(shell_set))
-    ].copy()
-    fwd["_is_rev"] = False
-
-    rev = df[
-        (df["pos_b"] == pos_a)
-        & (df["mut_b"] == mut_a)
-        & (df["shell_b"] == "1st")
-        & (df["shell_a"].isin(shell_set))
-    ].copy()
-    rev["_is_rev"] = True
-
-    cand = pd.concat([fwd, rev], ignore_index=True)
-    if cand.empty:
-        return pd.DataFrame()
-
-    is_rev = cand["_is_rev"].to_numpy(dtype=bool)
-    model_df = cand.drop(columns=["_is_rev"])
-    bundle = store.build_features(model_df)
-    preds = model.predict(model_df, bundle)
-
-    q_pos = np.where(is_rev, cand["pos_b"].astype(int), cand["pos_a"].astype(int))
-    q_wt = np.where(is_rev, cand["wt_b"].astype(str), cand["wt_a"].astype(str))
-    q_mut = np.where(is_rev, cand["mut_b"].astype(str), cand["mut_a"].astype(str))
-    q_y = np.where(is_rev, cand["y_b"].to_numpy(dtype=float), cand["y_a"].to_numpy(dtype=float))
-    q_dist_site = np.where(is_rev, bundle.geom[:, 3], bundle.geom[:, 2])
-
-    p_pos = np.where(is_rev, cand["pos_a"].astype(int), cand["pos_b"].astype(int))
-    p_wt = np.where(is_rev, cand["wt_a"].astype(str), cand["wt_b"].astype(str))
-    p_mut = np.where(is_rev, cand["mut_a"].astype(str), cand["mut_b"].astype(str))
-    p_shell = np.where(is_rev, cand["shell_a"].astype(str), cand["shell_b"].astype(str))
-    p_y = np.where(is_rev, cand["y_a"].to_numpy(dtype=float), cand["y_b"].to_numpy(dtype=float))
-    p_dist_site = np.where(is_rev, bundle.geom[:, 2], bundle.geom[:, 3])
-    p_sasa = np.where(is_rev, bundle.geom[:, 4], bundle.geom[:, 5])
-
-    exp_y_ab = cand["y_ab"].to_numpy(dtype=float)
-    exp_delta_epi = cand["delta_epi"].to_numpy(dtype=float)
-    # Recompute rescue label cleanly from the query mutation's perspective on reversed 1st-1st pairs
-    exp_is_rescue = np.where(
-        is_rev,
-        ((q_y < TAU_DEL) & (exp_y_ab > TAU_RESCUE) & (exp_delta_epi > 0.0)).astype(int),
-        cand["is_rescue"].to_numpy(dtype=int),
-    )
-
-    out = pd.DataFrame(
-        {
-            "pos_a": q_pos.astype(int),
-            "wt_a": q_wt.astype(str),
-            "mut_a": q_mut.astype(str),
-            "pos_b": p_pos.astype(int),
-            "wt_b": p_wt.astype(str),
-            "mut_b": p_mut.astype(str),
-            "partner_shell": p_shell.astype(str),
-            "rescue_mut": pd.Series(p_wt.astype(str)) + pd.Series(p_pos.astype(int)).astype(str) + pd.Series(p_mut.astype(str)),
-            "pred_y_ab": preds.y_ab_pred,
-            "pred_delta_epi": preds.delta_epi_pred,
-            "y_add": q_y + p_y - cand["y_wt"].to_numpy(dtype=float),
-            "y_a": q_y,
-            "y_b": p_y,
-            "cb_dist_A": bundle.geom[:, 0],
-            "min_heavy_dist_A": bundle.geom[:, 1],
-            "dist_site_a_A": q_dist_site,
-            "dist_site_b_A": p_dist_site,
-            "sasa_b_A2": p_sasa,
-            "exp_y_ab": exp_y_ab,
-            "exp_delta_epi": exp_delta_epi,
-            "exp_is_rescue": exp_is_rescue.astype(int),
-        }
-    )
-    out = out.drop_duplicates(subset=["pos_b", "mut_b"], keep="first")
-    out = out.sort_values("pred_y_ab", ascending=False, kind="mergesort").reset_index(drop=True)
-    out.insert(0, "rank", np.arange(1, len(out) + 1))
-    return out
-
-
 def rank_second_shell_rescues(
     df: pd.DataFrame,
     store: FeatureStore,
@@ -284,23 +177,46 @@ def rank_second_shell_rescues(
     pos_a: int,
     mut_a: str,
 ) -> pd.DataFrame:
-    """Rank 2nd-shell candidate partners for deleterious 1st-shell mutation (pos_a, mut_a)."""
-    return rank_partner_rescues(df, store, model, pos_a=pos_a, mut_a=mut_a, partner_shells=("2nd",))
+    """Rank all 2nd-shell candidate partners for deleterious 1st-shell mutation (pos_a, mut_a)."""
+    cand = df[
+        (df["pos_a"] == pos_a)
+        & (df["mut_a"] == mut_a)
+        & (df["shell_a"] == "1st")
+        & (df["shell_b"] == "2nd")
+    ].copy().reset_index(drop=True)
+    if cand.empty:
+        return pd.DataFrame()
 
+    bundle = store.build_features(cand)
+    preds = model.predict(cand, bundle)
 
-@st.cache_data(max_entries=256, show_spinner=False)
-def cached_rank_partner_rescues(
-    dataset_key: str,
-    model_key: str,
-    pos_a: int,
-    mut_a: str,
-    partner_shells: Tuple[str, ...] = ("1st", "2nd"),
-) -> pd.DataFrame:
-    """Cache partner rescue predictions so fragment interactions never rerun inference."""
-    df = load_dataset(dataset_key)
-    store = load_feature_store()
-    model = load_checkpoint(dataset_key, model_key)
-    return rank_partner_rescues(df, store, model, pos_a=pos_a, mut_a=mut_a, partner_shells=partner_shells)
+    out = pd.DataFrame(
+        {
+            "pos_a": cand["pos_a"].astype(int),
+            "wt_a": cand["wt_a"].astype(str),
+            "mut_a": cand["mut_a"].astype(str),
+            "pos_b": cand["pos_b"].astype(int),
+            "wt_b": cand["wt_b"].astype(str),
+            "mut_b": cand["mut_b"].astype(str),
+            "rescue_mut": cand["wt_b"].astype(str) + cand["pos_b"].astype(str) + cand["mut_b"].astype(str),
+            "pred_y_ab": preds.y_ab_pred,
+            "pred_delta_epi": preds.delta_epi_pred,
+            "y_add": cand["y_a"] + cand["y_b"] - cand["y_wt"],
+            "y_a": cand["y_a"],
+            "y_b": cand["y_b"],
+            "cb_dist_A": bundle.geom[:, 0],
+            "min_heavy_dist_A": bundle.geom[:, 1],
+            "dist_site_a_A": bundle.geom[:, 2],
+            "dist_site_b_A": bundle.geom[:, 3],
+            "sasa_b_A2": bundle.geom[:, 5],
+            "exp_y_ab": cand["y_ab"],
+            "exp_delta_epi": cand["delta_epi"],
+            "exp_is_rescue": cand["is_rescue"].astype(int),
+        }
+    )
+    out = out.sort_values("pred_y_ab", ascending=False, kind="mergesort").reset_index(drop=True)
+    out.insert(0, "rank", np.arange(1, len(out) + 1))
+    return out
 
 
 @st.cache_data(max_entries=256, show_spinner=False)
@@ -310,8 +226,11 @@ def cached_rank_second_shell_rescues(
     pos_a: int,
     mut_a: str,
 ) -> pd.DataFrame:
-    """Cache 2nd-shell rescue predictions (backward-compatible helper)."""
-    return cached_rank_partner_rescues(dataset_key, model_key, pos_a, mut_a, partner_shells=("2nd",))
+    """Cache 2nd-shell rescue predictions so fragment interactions never rerun inference."""
+    df = load_dataset(dataset_key)
+    store = load_feature_store()
+    model = load_checkpoint(dataset_key, model_key)
+    return rank_second_shell_rescues(df, store, model, pos_a=pos_a, mut_a=mut_a)
 
 
 @st.cache_data(max_entries=256, show_spinner=False)
@@ -319,11 +238,10 @@ def cached_model_agreement(
     dataset_key: str,
     pos_a: int,
     mut_a: str,
-    partner_shells: Tuple[str, ...] = ("1st", "2nd"),
 ) -> pd.DataFrame:
     """Compare PyTorch, LightGBM, and Additive rankings side by side for the same 1st-shell mutant."""
-    r_pt = cached_rank_partner_rescues(dataset_key, "pytorch_seq_plus_3d", pos_a, mut_a, partner_shells)
-    r_lgb = cached_rank_partner_rescues(dataset_key, "lightgbm", pos_a, mut_a, partner_shells)
+    r_pt = cached_rank_second_shell_rescues(dataset_key, "pytorch_seq_plus_3d", pos_a, mut_a)
+    r_lgb = cached_rank_second_shell_rescues(dataset_key, "lightgbm", pos_a, mut_a)
     if r_pt.empty or r_lgb.empty:
         return pd.DataFrame()
 
@@ -373,16 +291,15 @@ def build_ctxm14_substrate_comparison(
     mut_a: str,
     store: FeatureStore,
     model_key: str,
-    partner_shells: Tuple[str, ...] = ("2nd",),
 ) -> pd.DataFrame:
-    """Compare Ampicillin vs. Cefotaxime rescue predictions for the same 1st-shell mutant."""
+    """Compare Ampicillin vs. Cefotaxime 2nd-shell rescue predictions for the same 1st-shell mutant."""
     amp_df = load_dataset("ctxm14_amp")
     ctx_df = load_dataset("ctxm14_ctx")
     amp_model = load_checkpoint("ctxm14_amp", model_key)
     ctx_model = load_checkpoint("ctxm14_ctx", model_key)
 
-    r_amp = rank_partner_rescues(amp_df, store, amp_model, pos_a=pos_a, mut_a=mut_a, partner_shells=partner_shells)
-    r_ctx = rank_partner_rescues(ctx_df, store, ctx_model, pos_a=pos_a, mut_a=mut_a, partner_shells=partner_shells)
+    r_amp = rank_second_shell_rescues(amp_df, store, amp_model, pos_a=pos_a, mut_a=mut_a)
+    r_ctx = rank_second_shell_rescues(ctx_df, store, ctx_model, pos_a=pos_a, mut_a=mut_a)
     if r_amp.empty or r_ctx.empty:
         return pd.DataFrame()
 
@@ -425,17 +342,10 @@ def cached_ctxm14_substrate_comparison(
     pos_a: int,
     mut_a: str,
     model_key: str,
-    partner_shells: Tuple[str, ...] = ("2nd",),
 ) -> pd.DataFrame:
     """Cache Ampicillin vs. Cefotaxime comparison predictions."""
     store = load_feature_store()
-    return build_ctxm14_substrate_comparison(
-        pos_a=pos_a,
-        mut_a=mut_a,
-        store=store,
-        model_key=model_key,
-        partner_shells=partner_shells,
-    )
+    return build_ctxm14_substrate_comparison(pos_a=pos_a, mut_a=mut_a, store=store, model_key=model_key)
 
 
 @st.cache_data(max_entries=16, show_spinner=False)
@@ -601,7 +511,6 @@ def render_candidates_and_viewer(
     ranked_df: pd.DataFrame,
     top_df: pd.DataFrame,
     top_k: int,
-    partner_shells: Tuple[str, ...] = ("1st", "2nd"),
     substrate_class_by_pos: Optional[Dict[int, str]] = None,
 ) -> None:
     """Interactive site/mutation table, persistent multi-residue 3D viewer, and per-site analytics."""
@@ -609,7 +518,6 @@ def render_candidates_and_viewer(
     top_df = top_df.reset_index(drop=True)
     sites_all_df = summarize_second_shell_sites(ranked_df)
     top_sites_df = sites_all_df.head(top_k).reset_index(drop=True)
-    shell_scope_txt = " + ".join(f"{s}-shell" if s != "distal" else "distal" for s in partner_shells)
 
     st.session_state.setdefault("recenter_seq", 0)
     st.session_state.setdefault("focused_cand_idx", 0)
@@ -624,7 +532,7 @@ def render_candidates_and_viewer(
 
     is_site_mode = view_mode == "by_site" and not top_sites_df.empty
     active_df = top_sites_df if is_site_mode else top_df
-    ctx_key = (dataset_key, model_key, int(pos_a), str(mut_a), int(top_k), view_mode, partner_shells)
+    ctx_key = (dataset_key, model_key, int(pos_a), str(mut_a), int(top_k), view_mode)
     if st.session_state.get("viewer_ctx_key") != ctx_key:
         st.session_state["viewer_ctx_key"] = ctx_key
         st.session_state["focused_cand_idx"] = 0
@@ -675,12 +583,12 @@ def render_candidates_and_viewer(
             st.session_state["mut"] = target_mut
             st.rerun(scope="app")
 
-    # Card 1 (Full-width): Alterable partner residue sites / All mutations table
+    # Card 1 (Full-width): Alterable 2nd-shell residue sites / All mutations table
     with st.container(border=True):
         if is_site_mode:
-            st.subheader(f"Alterable partner residue sites for {mut_a_label} ({shell_scope_txt})")
+            st.subheader(f"Alterable 2nd-shell residue sites for {mut_a_label}")
         else:
-            st.subheader(f"Top-{top_k} predicted partner mutations for {mut_a_label} ({shell_scope_txt})")
+            st.subheader(f"Top-{top_k} predicted 2nd-shell mutations for {mut_a_label}")
 
         with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="bottom"):
             chosen_mode = st.segmented_control(
@@ -715,7 +623,6 @@ def render_candidates_and_viewer(
                 str(mut_a),
                 int(top_k),
                 view_mode,
-                partner_shells,
             )
             st.session_state["focused_cand_idx"] = 0
             st.session_state["focus_cand_select"] = 0
@@ -736,7 +643,6 @@ def render_candidates_and_viewer(
                 [
                     "site_rank",
                     "site_label",
-                    "partner_shell",
                     "best_mut",
                     "best_pred_delta_epi",
                     "best_gain_vs_ya",
@@ -749,7 +655,6 @@ def render_candidates_and_viewer(
                 columns={
                     "site_rank": "Rank",
                     "site_label": "Site",
-                    "partner_shell": "Shell",
                     "best_mut": "Best Mut",
                     "best_pred_delta_epi": "Best Δ_epi",
                     "best_gain_vs_ya": "Gain vs y_A",
@@ -786,7 +691,6 @@ def render_candidates_and_viewer(
                 [
                     "rank",
                     "rescue_mut",
-                    "partner_shell",
                     "pred_delta_epi",
                     "pred_y_ab",
                     "y_add",
@@ -799,8 +703,7 @@ def render_candidates_and_viewer(
             ].rename(
                 columns={
                     "rank": "Rank",
-                    "rescue_mut": "Partner Mut",
-                    "partner_shell": "Shell",
+                    "rescue_mut": "2nd-Shell Mut",
                     "pred_delta_epi": "Pred Δ_epi",
                     "pred_y_ab": "Pred ŷ_AB",
                     "y_add": "Additive y",
@@ -866,26 +769,25 @@ def render_candidates_and_viewer(
 
             if is_site_mode:
                 st.selectbox(
-                    "Focused partner residue site",
+                    "Focused 2nd-shell residue site",
                     options=list(range(len(top_sites_df))),
                     key="focus_cand_select",
                     on_change=_on_focus_select_change,
                     format_func=lambda i: (
-                        f"Site #{int(top_sites_df.iloc[i]['site_rank'])}: {top_sites_df.iloc[i]['site_label']} "
-                        f"({top_sites_df.iloc[i]['partner_shell']}) — "
-                        f"{top_sites_df.iloc[i]['adv_ratio_label']} adv. "
+                        f"Site #{int(top_sites_df.iloc[i]['site_rank'])}: {top_sites_df.iloc[i]['site_label']} — "
+                        f"{top_sites_df.iloc[i]['adv_ratio_label']} advantageous "
                         f"(best {top_sites_df.iloc[i]['best_mut']}, Δ̂_epi={float(top_sites_df.iloc[i]['best_pred_delta_epi']):+.2f})"
                     ),
                 )
             else:
                 st.selectbox(
-                    "Focused partner candidate",
+                    "Focused 2nd-shell candidate",
                     options=list(range(len(top_df))),
                     key="focus_cand_select",
                     on_change=_on_focus_select_change,
                     format_func=lambda i: (
                         f"Rank #{int(top_df.iloc[i]['rank'])}: {top_df.iloc[i]['rescue_mut']} "
-                        f"({top_df.iloc[i]['partner_shell']}, Cβ–Cβ {float(top_df.iloc[i]['cb_dist_A']):.2f} Å, "
+                        f"(Cβ–Cβ {float(top_df.iloc[i]['cb_dist_A']):.2f} Å, "
                         f"Δ̂_epi={float(top_df.iloc[i]['pred_delta_epi']):+.2f})"
                     ),
                 )
@@ -1025,7 +927,7 @@ def render_candidates_and_viewer(
         n_first_sites = len(payload["first_shell_sites"])
         n_unique_sites = len(payload["second_shell_sites"])
         mode_note = {
-            "rank": "**Bright green** = focused partner | **Gold** = compared | **Coral/amber** = 1st-shell partners | **Mint/teal** = 2nd-shell partners | **Lavender** = distal",
+            "rank": "**Bright green** = focused 2nd-shell | **Gold** = compared | **Mint/teal** = beneficial 2nd-shell | **Slate** = neutral",
             "epistasis": (
                 f"**Color ramp (indigo → teal → emerald → gold)** = best Pred Δ_epi "
                 f"({payload['epi_range'][0]:+.2f} to {payload['epi_range'][1]:+.2f})"
@@ -1039,23 +941,17 @@ def render_candidates_and_viewer(
             "gb1": "**Blue** ribbon = IgG-Fc partner chain (Chain A).",
         }[dataset_key]
         st.caption(
-            f"PDB `{pdb_name}` ({n_first_sites} 1st-shell & {n_unique_sites} partner sites) | "
-            f"**Red** = active 1st-shell query `{mut_a_label}` | {mode_note} (`★` = true rescue) | {context_note}"
+            f"PDB `{pdb_name}` ({n_first_sites} 1st-shell & {n_unique_sites} 2nd-shell sites) | "
+            f"**Red** = active 1st-shell `{mut_a_label}` | **Coral** = all other 1st-shell AAs (hover for deleterious muts, click to switch query) | "
+            f"{mode_note} (`★` = true rescue) | {context_note}"
         )
 
-    # Fragment-synced Deep-Dive Analytics row (tracks focused partner position immediately)
-    focused_partner_shell = (
-        str(top_sites_df.iloc[focused_idx]["partner_shell"])
-        if is_site_mode
-        else str(top_df.iloc[focused_idx]["partner_shell"])
-    )
+    # Fragment-synced Deep-Dive Analytics row (tracks focused 2nd-shell position immediately)
     col_aa, col_cmp = st.columns(2)
 
     with col_aa:
         with st.container(border=True):
-            st.subheader(
-                f"Amino-acid substitution profile at {focused_partner_shell}-shell site {focused_wt_b}{focused_pos_b}"
-            )
+            st.subheader(f"Amino-acid substitution profile at 2nd-shell site {focused_wt_b}{focused_pos_b}")
             st.caption(
                 f"All tested mutations at {focused_wt_b}{focused_pos_b} paired with {mut_a_label}, sorted by predicted Δ_epi."
             )
@@ -1066,14 +962,14 @@ def render_candidates_and_viewer(
                 key="aa_profile_chart",
                 alt=(
                     f"Predicted versus experimental epistasis across amino-acid substitutions "
-                    f"at {focused_partner_shell}-shell site {focused_wt_b}{focused_pos_b} paired with {mut_a_label}"
+                    f"at second-shell site {focused_wt_b}{focused_pos_b} paired with {mut_a_label}"
                 ),
             )
 
     with col_cmp:
         with st.container(border=True):
             st.subheader(f"Model agreement: PyTorch vs. LightGBM vs. Additive ({mut_a_label})")
-            cmp_all = cached_model_agreement(dataset_key, pos_a=pos_a, mut_a=mut_a, partner_shells=partner_shells)
+            cmp_all = cached_model_agreement(dataset_key, pos_a=pos_a, mut_a=mut_a)
             if not cmp_all.empty:
                 cmp_top = cmp_all.head(min(10, top_k))
                 lifted = cmp_all[(cmp_all["exp_is_rescue"] == 1) & (cmp_all["pytorch_gain_vs_add"] > 0)]
@@ -1508,20 +1404,8 @@ def main() -> None:
         )
         selected_opt = mut_by_label[selected_mut_label]
 
-        partner_mode = st.segmented_control(
-            "Partner shells to rank",
-            options=list(PARTNER_SHELL_MODES.keys()),
-            default="1st_and_2nd",
-            format_func=lambda k: PARTNER_SHELL_LABELS[k],
-            key="partner_shells",
-            bind="query-params",
-        )
-        if partner_mode is None:
-            partner_mode = "1st_and_2nd"
-        partner_shells = PARTNER_SHELL_MODES[partner_mode]
-
         top_k = st.slider(
-            "Top-K partner candidates / sites",
+            "Top-K 2nd-shell candidates",
             min_value=5,
             max_value=20,
             value=10,
@@ -1548,11 +1432,9 @@ def main() -> None:
 
     if tab_rec.open:
         with tab_rec:
-            ranked = cached_rank_partner_rescues(
-                dataset_key, model_key, pos_a=pos_a, mut_a=mut_a, partner_shells=partner_shells
-            )
+            ranked = cached_rank_second_shell_rescues(dataset_key, model_key, pos_a=pos_a, mut_a=mut_a)
             if ranked.empty:
-                st.warning(f"No partner candidates found for {mut_a_label} in {dataset_key}.")
+                st.warning(f"No 2nd-shell partner candidates found for {mut_a_label} in {dataset_key}.")
                 return
 
             top_df = ranked.head(top_k).copy()
@@ -1569,8 +1451,8 @@ def main() -> None:
                     "1st shell (<5 Å)",
                 )
                 c3.metric(
-                    "Top-1 predicted partner rescue",
-                    f"{top1['rescue_mut']} ({top1['partner_shell']})",
+                    "Top-1 predicted 2nd-shell rescue",
+                    str(top1["rescue_mut"]),
                     f"Δ̂_epi = {float(top1['pred_delta_epi']):+.2f} | ŷ_AB = {float(top1['pred_y_ab']):+.2f}",
                 )
                 c4.metric(
@@ -1580,7 +1462,7 @@ def main() -> None:
                 )
 
             comp_df = (
-                cached_ctxm14_substrate_comparison(pos_a, mut_a, model_key, partner_shells=partner_shells)
+                cached_ctxm14_substrate_comparison(pos_a, mut_a, model_key)
                 if DATASET_TO_PROTEIN[dataset_key] == "ctxm14"
                 else pd.DataFrame()
             )
@@ -1596,7 +1478,6 @@ def main() -> None:
                 ranked_df=ranked,
                 top_df=top_df,
                 top_k=top_k,
-                partner_shells=partner_shells,
                 substrate_class_by_pos=substrate_class_by_pos,
             )
 

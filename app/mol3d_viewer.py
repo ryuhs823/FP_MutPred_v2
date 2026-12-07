@@ -81,13 +81,11 @@ def summarize_second_shell_sites(ranked_df: pd.DataFrame) -> pd.DataFrame:
         else:
             adv_preview = "—"
 
-        partner_shell = str(best["partner_shell"]) if "partner_shell" in best else "2nd"
         rows.append(
             {
                 "pos_b": int(pos_b),
                 "wt_b": str(best["wt_b"]),
                 "site_label": f"{best['wt_b']}{int(pos_b)}",
-                "partner_shell": partner_shell,
                 "best_mut": str(best["rescue_mut"]),
                 "best_mut_rank": int(best["rank"]),
                 "best_pred_delta_epi": float(g["pred_delta_epi"].max()),
@@ -398,14 +396,12 @@ def build_viewer_payload(
             )
 
         sub_cls = substrate_class_by_pos.get(pb, "Non-rescue") if substrate_class_by_pos else None
-        partner_shell = str(best_row["partner_shell"]) if "partner_shell" in best_row else "2nd"
         top_muts = [str(m) for m in grp["rescue_mut"].tolist()[:6]]
         star = " ★" if n_res > 0 else ""
-        shell_prefix = f"{partner_shell}: " if partner_shell != "2nd" else ""
         if n_adv > 0:
-            short_label = f"{shell_prefix}{best_row['wt_b']}{pb} (+{n_adv} adv){star}"
+            short_label = f"{best_row['wt_b']}{pb} (+{n_adv} adv){star}"
         else:
-            short_label = f"{shell_prefix}{best_row['wt_b']}{pb} ({best_row['rescue_mut']}){star}"
+            short_label = f"{best_row['wt_b']}{pb} ({best_row['rescue_mut']}){star}"
 
         second_shell_sites.append(
             {
@@ -413,7 +409,6 @@ def build_viewer_payload(
                 "pos_b": pb,
                 "pdb_res": pdb_pb,
                 "wt_b": str(best_row["wt_b"]),
-                "partner_shell": partner_shell,
                 "best_rank": int(best_row["rank"]),
                 "best_mut": str(best_row["rescue_mut"]),
                 "top_muts": top_muts,
@@ -448,12 +443,7 @@ def build_viewer_payload(
         elif effective_color_mode == "substrate":
             site["display_color"] = site["substrate_color"]
         else:
-            pshell = site.get("partner_shell", "2nd")
-            if pshell == "1st":
-                site["display_color"] = "#FFAB40" if site["has_true_rescue"] else ("#FF8A65" if site["n_advantageous"] > 0 else "#BCAAA4")
-            elif pshell == "distal":
-                site["display_color"] = "#CE93D8" if site["has_true_rescue"] else ("#B39DDB" if site["n_advantageous"] > 0 else "#90A4AE")
-            elif site["has_true_rescue"]:
+            if site["has_true_rescue"]:
                 site["display_color"] = "#81C784"
             elif site["n_advantageous"] > 0:
                 site["display_color"] = "#4DB6AC"
@@ -555,7 +545,6 @@ def build_viewer_payload(
             "pdb_res": pdb_res_focused,
             "label": str(insp["rescue_mut"]),
             "site_label": f"{insp['wt_b']}{focused_pos_b}",
-            "partner_shell": str(insp["partner_shell"]) if "partner_shell" in insp else "2nd",
             "n_advantageous": int(focused_site_info["n_advantageous"]) if focused_site_info else 0,
             "cb_dist": float(insp["cb_dist_A"]),
             "pred_delta_epi": float(insp["pred_delta_epi"]),
@@ -943,8 +932,7 @@ function showSiteInspector(inspectorEl, site, isHovering) {
   pill.textContent = isHovering ? "Hovering" : "Focused";
   const title = document.createElement("div");
   title.className = "fp-mol-hover-title";
-  const shellLbl = site.partner_shell ? `${site.partner_shell}-shell` : "2nd-shell";
-  title.textContent = `${site.wt_b}${site.pos_b} (${shellLbl} • #${site.site_rank})`;
+  title.textContent = `${site.wt_b}${site.pos_b} (Site #${site.site_rank})`;
   titleWrap.appendChild(pill);
   titleWrap.appendChild(title);
 
@@ -1228,8 +1216,7 @@ function applyScene(state, data) {
     });
     const star = f.exp_is_rescue ? " ★" : "";
     const advTag = f.n_advantageous > 1 ? ` (+${f.n_advantageous} adv)` : "";
-    const fShell = f.partner_shell || "2nd";
-    viewer.addLabel(`${fShell}-shell: ${f.label}${advTag}${star}`, {
+    viewer.addLabel(`2nd-shell: ${f.label}${advTag}${star}`, {
       position: { x: bx, y: by, z: bz },
       backgroundColor: "#009E73",
       fontColor: "white",
@@ -1245,12 +1232,11 @@ function applyScene(state, data) {
     });
   }
 
-  // Render any remaining non-partner 1st-shell amino acids simultaneously (soft coral)
-  const partnerPosSet = new Set((data.second_shell_sites || []).map((s) => s.pos_b));
+  // Render all other 1st-shell amino acids simultaneously (soft coral) so the full 1st-shell ring is visible
   const fsSites = data.first_shell_sites || [];
   if (data.show_all_first_shell && fsSites.length > 0) {
     for (const fsSite of fsSites) {
-      if (fsSite.is_active || partnerPosSet.has(fsSite.pos_a)) continue;
+      if (fsSite.is_active) continue;
       viewer.addStyle(
         { chain: data.chain_id, resi: fsSite.pdb_res },
         {
@@ -1356,7 +1342,7 @@ function applyScene(state, data) {
   const cmpNote = nCmp > 0 ? ` • +${nCmp} compared` : "";
   if (state.statusEl) {
     state.statusEl.classList.remove("fp-error");
-    state.statusEl.textContent = `${data.pdb_name} • ${nFirst} 1st-shell • ${nSites} partner sites (${nAdvSites} beneficial)${cmpNote}`;
+    state.statusEl.textContent = `${data.pdb_name} • ${nFirst} 1st-shell • ${nSites} 2nd-shell (${nAdvSites} beneficial)${cmpNote}`;
   }
 }
 
