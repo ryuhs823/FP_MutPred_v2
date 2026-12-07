@@ -48,6 +48,7 @@ from app.mol3d_viewer import (
     build_viewer_payload,
     load_pdb_structure_cache,
     render_persistent_mol3d_viewer,
+    summarize_second_shell_sites,
 )
 from src.data_utils import (
     CTXM14_CATALYTIC_POSITIONS,
@@ -504,28 +505,182 @@ def render_candidates_and_viewer(
     top_k: int,
     substrate_class_by_pos: Optional[Dict[int, str]] = None,
 ) -> None:
-    """Interactive candidate table, persistent multi-residue 3D viewer, and per-site analytics."""
+    """Interactive site/mutation table, persistent multi-residue 3D viewer, and per-site analytics."""
     protein = DATASET_TO_PROTEIN[dataset_key]
-    ctx_key = (dataset_key, model_key, int(pos_a), str(mut_a), int(top_k))
+    top_df = top_df.reset_index(drop=True)
+    sites_all_df = summarize_second_shell_sites(ranked_df)
+    top_sites_df = sites_all_df.head(top_k).reset_index(drop=True)
+
     st.session_state.setdefault("recenter_seq", 0)
     st.session_state.setdefault("focused_cand_idx", 0)
     st.session_state.setdefault("focus_cand_select", 0)
     st.session_state.setdefault("compared_cand_indices", [])
     st.session_state.setdefault("prev_table_rows", [])
 
-    if st.session_state.get("viewer_ctx_key") != ctx_key:
-        st.session_state["viewer_ctx_key"] = ctx_key
-        st.session_state["focused_cand_idx"] = 0
-        st.session_state["focus_cand_select"] = 0
-        st.session_state["compared_cand_indices"] = []
-        st.session_state["prev_table_rows"] = []
+    col_table, col_3d = st.columns([1.25, 1.0])
 
-    top_df = top_df.reset_index(drop=True)
-    pos_b_to_best_idx: Dict[int, int] = {}
-    for row_idx, row in top_df.iterrows():
-        pb = int(row["pos_b"])
-        if pb not in pos_b_to_best_idx:
-            pos_b_to_best_idx[pb] = int(row_idx)
+    with col_table:
+        with st.container(border=True):
+            hdr_left, hdr_mid, hdr_right = st.columns([2.2, 1.35, 0.95], vertical_alignment="bottom")
+            with hdr_mid:
+                view_mode = st.segmented_control(
+                    "Grouping",
+                    options=["by_site", "all_muts"],
+                    default="by_site",
+                    format_func=lambda v: {"by_site": "By residue site", "all_muts": "All mutations"}[v],
+                    key="table_view_mode",
+                )
+                if view_mode is None:
+                    view_mode = "by_site"
+
+            is_site_mode = view_mode == "by_site" and not top_sites_df.empty
+            active_df = top_sites_df if is_site_mode else top_df
+            ctx_key = (dataset_key, model_key, int(pos_a), str(mut_a), int(top_k), view_mode)
+            if st.session_state.get("viewer_ctx_key") != ctx_key:
+                st.session_state["viewer_ctx_key"] = ctx_key
+                st.session_state["focused_cand_idx"] = 0
+                st.session_state["focus_cand_select"] = 0
+                st.session_state["compared_cand_indices"] = []
+                st.session_state["prev_table_rows"] = []
+
+            pos_b_to_best_idx: Dict[int, int] = {}
+            for row_idx, row in active_df.iterrows():
+                pb = int(row["pos_b"])
+                if pb not in pos_b_to_best_idx:
+                    pos_b_to_best_idx[pb] = int(row_idx)
+
+            with hdr_left:
+                if is_site_mode:
+                    st.subheader(f"Alterable 2nd-shell residue sites for {mut_a_label}")
+                else:
+                    st.subheader(f"Top-{top_k} predicted 2nd-shell mutations for {mut_a_label}")
+            with hdr_right:
+                dl_df = top_sites_df if is_site_mode else top_df
+                dl_suffix = "sites" if is_site_mode else f"top{top_k}_rescues"
+                st.download_button(
+                    "Export CSV",
+                    data=dl_df.to_csv(index=False).encode("utf-8"),
+                    file_name=f"{dataset_key}_{mut_a_label}_{dl_suffix}.csv",
+                    mime="text/csv",
+                    icon=":material/download:",
+                    width="stretch",
+                    key="download_candidates_csv",
+                )
+
+            if is_site_mode:
+                st.caption(
+                    "One row per unique 2nd-shell position (no duplicate AAs). Hover any highlighted residue in 3D "
+                    "to see its advantageous mutations, or select rows to focus/compare."
+                )
+                site_disp = top_sites_df[
+                    [
+                        "site_rank",
+                        "site_label",
+                        "best_mut",
+                        "best_pred_delta_epi",
+                        "best_gain_vs_ya",
+                        "adv_ratio_label",
+                        "top_beneficial_aas",
+                        "cb_dist_A",
+                        "n_true_rescues",
+                    ]
+                ].rename(
+                    columns={
+                        "site_rank": "Rank",
+                        "site_label": "Site",
+                        "best_mut": "Best Mut",
+                        "best_pred_delta_epi": "Best Δ_epi",
+                        "best_gain_vs_ya": "Gain vs y_A",
+                        "adv_ratio_label": "Adv. Muts",
+                        "top_beneficial_aas": "Beneficial AAs",
+                        "cb_dist_A": "Cβ–Cβ (Å)",
+                        "n_true_rescues": "True Rescues",
+                    }
+                )
+                table_event = st.dataframe(
+                    site_disp,
+                    key="candidate_table_sites",
+                    on_select="rerun",
+                    selection_mode="multi-row",
+                    width="stretch",
+                    hide_index=True,
+                    alt=(
+                        f"Alterable second-shell residue sites for {mut_a_label} in "
+                        f"{DATASET_DISPLAY[dataset_key]}, showing advantageous mutation counts and best epistasis"
+                    ),
+                    column_config={
+                        "Rank": st.column_config.NumberColumn(format="%d"),
+                        "Best Δ_epi": st.column_config.NumberColumn(format="%+.3f"),
+                        "Gain vs y_A": st.column_config.NumberColumn(format="%+.3f"),
+                        "Cβ–Cβ (Å)": st.column_config.NumberColumn(format="%.2f"),
+                        "True Rescues": st.column_config.NumberColumn(format="%d"),
+                    },
+                )
+            else:
+                st.caption(
+                    "Select one row to focus in 3D, or select multiple rows to compare gold distance lines simultaneously."
+                )
+                display_df = top_df[
+                    [
+                        "rank",
+                        "rescue_mut",
+                        "pred_delta_epi",
+                        "pred_y_ab",
+                        "y_add",
+                        "cb_dist_A",
+                        "dist_site_b_A",
+                        "exp_delta_epi",
+                        "exp_y_ab",
+                        "exp_is_rescue",
+                    ]
+                ].rename(
+                    columns={
+                        "rank": "Rank",
+                        "rescue_mut": "2nd-Shell Mut",
+                        "pred_delta_epi": "Pred Δ_epi",
+                        "pred_y_ab": "Pred ŷ_AB",
+                        "y_add": "Additive y",
+                        "cb_dist_A": "Cβ–Cβ (Å)",
+                        "dist_site_b_A": "Site Dist (Å)",
+                        "exp_delta_epi": "Exp Δ_epi",
+                        "exp_y_ab": "Exp y_AB",
+                        "exp_is_rescue": "True Rescue",
+                    }
+                )
+                display_df["True Rescue"] = display_df["True Rescue"].map({1: "YES", 0: "no"})
+                table_event = st.dataframe(
+                    display_df,
+                    key="candidate_table",
+                    on_select="rerun",
+                    selection_mode="multi-row",
+                    width="stretch",
+                    hide_index=True,
+                    alt=(
+                        f"Ranked top {top_k} predicted second-shell rescue candidates for "
+                        f"{mut_a_label} in {DATASET_DISPLAY[dataset_key]}"
+                    ),
+                    column_config={
+                        "Rank": st.column_config.NumberColumn("Rank", format="%d"),
+                        "Pred Δ_epi": st.column_config.NumberColumn("Pred Δ_epi", format="%+.3f"),
+                        "Pred ŷ_AB": st.column_config.NumberColumn("Pred ŷ_AB", format="%+.3f"),
+                        "Additive y": st.column_config.NumberColumn("Additive y", format="%+.3f"),
+                        "Cβ–Cβ (Å)": st.column_config.NumberColumn("Cβ–Cβ (Å)", format="%.2f"),
+                        "Site Dist (Å)": st.column_config.NumberColumn("Site Dist (Å)", format="%.2f"),
+                        "Exp Δ_epi": st.column_config.NumberColumn("Exp Δ_epi", format="%+.3f"),
+                        "Exp y_AB": st.column_config.NumberColumn("Exp y_AB", format="%+.3f"),
+                    },
+                )
+
+            selected_rows = [int(i) for i in table_event.selection.rows if 0 <= int(i) < len(active_df)]
+            prev_rows = st.session_state.get("prev_table_rows", [])
+            if selected_rows != prev_rows:
+                st.session_state["prev_table_rows"] = selected_rows
+                if selected_rows:
+                    st.session_state["focused_cand_idx"] = selected_rows[0]
+                    st.session_state["focus_cand_select"] = selected_rows[0]
+                    st.session_state["compared_cand_indices"] = selected_rows[1:]
+                else:
+                    st.session_state["compared_cand_indices"] = []
 
     def _on_focus_select_change() -> None:
         st.session_state["focused_cand_idx"] = int(st.session_state["focus_cand_select"])
@@ -544,107 +699,39 @@ def render_candidates_and_viewer(
                 st.session_state["focused_cand_idx"] = best_idx
                 st.session_state["focus_cand_select"] = best_idx
 
-    col_table, col_3d = st.columns([1.22, 1.0])
-
-    with col_table:
-        with st.container(border=True):
-            hdr_left, hdr_right = st.columns([2.6, 1.0], vertical_alignment="center")
-            with hdr_left:
-                st.subheader(f"Top-{top_k} predicted 2nd-shell candidates for {mut_a_label}")
-            with hdr_right:
-                st.download_button(
-                    "Export CSV",
-                    data=top_df.to_csv(index=False).encode("utf-8"),
-                    file_name=f"{dataset_key}_{mut_a_label}_top{top_k}_rescues.csv",
-                    mime="text/csv",
-                    icon=":material/download:",
-                    width="stretch",
-                    key="download_candidates_csv",
-                )
-            st.caption(
-                "Select one row to focus in 3D, or select multiple rows to compare gold distance lines simultaneously."
-            )
-            display_df = top_df[
-                [
-                    "rank",
-                    "rescue_mut",
-                    "pred_delta_epi",
-                    "pred_y_ab",
-                    "y_add",
-                    "cb_dist_A",
-                    "dist_site_b_A",
-                    "exp_delta_epi",
-                    "exp_y_ab",
-                    "exp_is_rescue",
-                ]
-            ].rename(
-                columns={
-                    "rank": "Rank",
-                    "rescue_mut": "2nd-Shell Mut",
-                    "pred_delta_epi": "Pred Δ_epi",
-                    "pred_y_ab": "Pred ŷ_AB",
-                    "y_add": "Additive y",
-                    "cb_dist_A": "Cβ–Cβ (Å)",
-                    "dist_site_b_A": "Site Dist (Å)",
-                    "exp_delta_epi": "Exp Δ_epi",
-                    "exp_y_ab": "Exp y_AB",
-                    "exp_is_rescue": "True Rescue",
-                }
-            )
-            display_df["True Rescue"] = display_df["True Rescue"].map({1: "YES", 0: "no"})
-            table_event = st.dataframe(
-                display_df,
-                key="candidate_table",
-                on_select="rerun",
-                selection_mode="multi-row",
-                width="stretch",
-                hide_index=True,
-                alt=(
-                    f"Ranked top {top_k} predicted second-shell rescue candidates for "
-                    f"{mut_a_label} in {DATASET_DISPLAY[dataset_key]}"
-                ),
-                column_config={
-                    "Rank": st.column_config.NumberColumn("Rank", format="%d"),
-                    "Pred Δ_epi": st.column_config.NumberColumn("Pred Δ_epi", format="%+.3f"),
-                    "Pred ŷ_AB": st.column_config.NumberColumn("Pred ŷ_AB", format="%+.3f"),
-                    "Additive y": st.column_config.NumberColumn("Additive y", format="%+.3f"),
-                    "Cβ–Cβ (Å)": st.column_config.NumberColumn("Cβ–Cβ (Å)", format="%.2f"),
-                    "Site Dist (Å)": st.column_config.NumberColumn("Site Dist (Å)", format="%.2f"),
-                    "Exp Δ_epi": st.column_config.NumberColumn("Exp Δ_epi", format="%+.3f"),
-                    "Exp y_AB": st.column_config.NumberColumn("Exp y_AB", format="%+.3f"),
-                },
-            )
-
-            selected_rows = [int(i) for i in table_event.selection.rows if 0 <= int(i) < len(top_df)]
-            prev_rows = st.session_state.get("prev_table_rows", [])
-            if selected_rows != prev_rows:
-                st.session_state["prev_table_rows"] = selected_rows
-                if selected_rows:
-                    st.session_state["focused_cand_idx"] = selected_rows[0]
-                    st.session_state["focus_cand_select"] = selected_rows[0]
-                    st.session_state["compared_cand_indices"] = selected_rows[1:]
-                else:
-                    st.session_state["compared_cand_indices"] = []
-
     with col_3d:
         with st.container(border=True):
             st.subheader("3D wild-type structure viewer")
             ctrl_select, ctrl_recenter = st.columns([3.1, 1.0], vertical_alignment="bottom")
             with ctrl_select:
-                cur_sel = max(0, min(int(st.session_state["focus_cand_select"]), len(top_df) - 1))
+                cur_sel = max(0, min(int(st.session_state["focus_cand_select"]), len(active_df) - 1))
                 if st.session_state["focus_cand_select"] != cur_sel:
                     st.session_state["focus_cand_select"] = cur_sel
-                st.selectbox(
-                    "Focused 2nd-shell candidate",
-                    options=list(range(len(top_df))),
-                    key="focus_cand_select",
-                    on_change=_on_focus_select_change,
-                    format_func=lambda i: (
-                        f"Rank #{int(top_df.iloc[i]['rank'])}: {top_df.iloc[i]['rescue_mut']} "
-                        f"(Cβ–Cβ {float(top_df.iloc[i]['cb_dist_A']):.2f} Å, "
-                        f"Δ̂_epi={float(top_df.iloc[i]['pred_delta_epi']):+.2f})"
-                    ),
-                )
+
+                if is_site_mode:
+                    st.selectbox(
+                        "Focused 2nd-shell residue site",
+                        options=list(range(len(top_sites_df))),
+                        key="focus_cand_select",
+                        on_change=_on_focus_select_change,
+                        format_func=lambda i: (
+                            f"Site #{int(top_sites_df.iloc[i]['site_rank'])}: {top_sites_df.iloc[i]['site_label']} — "
+                            f"{top_sites_df.iloc[i]['adv_ratio_label']} advantageous "
+                            f"(best {top_sites_df.iloc[i]['best_mut']}, Δ̂_epi={float(top_sites_df.iloc[i]['best_pred_delta_epi']):+.2f})"
+                        ),
+                    )
+                else:
+                    st.selectbox(
+                        "Focused 2nd-shell candidate",
+                        options=list(range(len(top_df))),
+                        key="focus_cand_select",
+                        on_change=_on_focus_select_change,
+                        format_func=lambda i: (
+                            f"Rank #{int(top_df.iloc[i]['rank'])}: {top_df.iloc[i]['rescue_mut']} "
+                            f"(Cβ–Cβ {float(top_df.iloc[i]['cb_dist_A']):.2f} Å, "
+                            f"Δ̂_epi={float(top_df.iloc[i]['pred_delta_epi']):+.2f})"
+                        ),
+                    )
             with ctrl_recenter:
                 if st.button(
                     "Recenter",
@@ -677,12 +764,12 @@ def render_candidates_and_viewer(
             with ctrl_opts:
                 with st.popover("Overlays", icon=":material/tune:", width="stretch"):
                     show_all_labels = st.toggle(
-                        "Show all Top-K labels",
+                        "Show all site labels",
                         value=True,
                         key="show_all_labels",
                     )
                     show_all_distances = st.toggle(
-                        "Show all Top-K distance lines",
+                        "Show all distance lines",
                         value=False,
                         key="show_all_distances",
                     )
@@ -702,38 +789,75 @@ def render_candidates_and_viewer(
                         key="spin_enabled",
                     )
 
-            focused_idx = max(0, min(int(st.session_state["focused_cand_idx"]), len(top_df) - 1))
+            focused_idx = max(0, min(int(st.session_state["focused_cand_idx"]), len(active_df) - 1))
             compared_indices = [
-                i for i in st.session_state.get("compared_cand_indices", []) if 0 <= i < len(top_df) and i != focused_idx
+                i
+                for i in st.session_state.get("compared_cand_indices", [])
+                if 0 <= i < len(active_df) and i != focused_idx
             ]
-            insp = top_df.iloc[focused_idx]
             meta = load_protein_meta()[protein]
             pdb_path = get_viewer_pdb_path(dataset_key)
             lig_cfg = CTXM14_LIGAND_VIEWER_CFG.get(dataset_key)
             first_shells, second_shells = get_dataset_shell_positions(dataset_key)
 
-            payload = build_viewer_payload(
-                dataset_key=dataset_key,
-                top_df=top_df,
-                focused_idx=focused_idx,
-                pos_a=pos_a,
-                wt_a=wt_a,
-                mut_a=mut_a,
-                meta=meta,
-                pdb_path=pdb_path,
-                ligand_cfg=lig_cfg,
-                compared_indices=compared_indices,
-                color_mode=color_mode,
-                substrate_class_by_pos=substrate_class_by_pos,
-                all_first_shell_dms=first_shells,
-                all_second_shell_dms=second_shells,
-                show_all_labels=show_all_labels,
-                show_all_distances=show_all_distances,
-                show_surface=show_surface,
-                show_all_shells=show_all_shells,
-                spin_enabled=spin_enabled,
-                recenter_seq=int(st.session_state["recenter_seq"]),
-            )
+            if is_site_mode:
+                focused_pos_b = int(top_sites_df.iloc[focused_idx]["pos_b"])
+                focused_wt_b = str(top_sites_df.iloc[focused_idx]["wt_b"])
+                compared_pos_list = [int(top_sites_df.iloc[i]["pos_b"]) for i in compared_indices]
+                display_pos_list = [int(p) for p in top_sites_df["pos_b"].tolist()]
+                payload = build_viewer_payload(
+                    dataset_key=dataset_key,
+                    top_df=top_df,
+                    focused_idx=0,
+                    pos_a=pos_a,
+                    wt_a=wt_a,
+                    mut_a=mut_a,
+                    meta=meta,
+                    pdb_path=pdb_path,
+                    full_ranked_df=ranked_df,
+                    display_pos_b=display_pos_list,
+                    focused_pos_b_override=focused_pos_b,
+                    compared_pos_b=compared_pos_list,
+                    ligand_cfg=lig_cfg,
+                    color_mode=color_mode,
+                    substrate_class_by_pos=substrate_class_by_pos,
+                    all_first_shell_dms=first_shells,
+                    all_second_shell_dms=second_shells,
+                    show_all_labels=show_all_labels,
+                    show_all_distances=show_all_distances,
+                    show_surface=show_surface,
+                    show_all_shells=show_all_shells,
+                    spin_enabled=spin_enabled,
+                    recenter_seq=int(st.session_state["recenter_seq"]),
+                )
+            else:
+                insp = top_df.iloc[focused_idx]
+                focused_pos_b = int(insp["pos_b"])
+                focused_wt_b = str(insp["wt_b"])
+                payload = build_viewer_payload(
+                    dataset_key=dataset_key,
+                    top_df=top_df,
+                    focused_idx=focused_idx,
+                    pos_a=pos_a,
+                    wt_a=wt_a,
+                    mut_a=mut_a,
+                    meta=meta,
+                    pdb_path=pdb_path,
+                    full_ranked_df=ranked_df,
+                    ligand_cfg=lig_cfg,
+                    compared_indices=compared_indices,
+                    color_mode=color_mode,
+                    substrate_class_by_pos=substrate_class_by_pos,
+                    all_first_shell_dms=first_shells,
+                    all_second_shell_dms=second_shells,
+                    show_all_labels=show_all_labels,
+                    show_all_distances=show_all_distances,
+                    show_surface=show_surface,
+                    show_all_shells=show_all_shells,
+                    spin_enabled=spin_enabled,
+                    recenter_seq=int(st.session_state["recenter_seq"]),
+                )
+
             render_persistent_mol3d_viewer(
                 payload,
                 key="mol3d_viewer",
@@ -743,7 +867,7 @@ def render_candidates_and_viewer(
             pdb_name = pdb_path.name
             n_unique_sites = len(payload["second_shell_sites"])
             mode_note = {
-                "rank": "**Bright green** = focused | **Gold** = multi-row compared | **Teal/mint** = other Top-K sites",
+                "rank": "**Bright green** = focused | **Gold** = compared | **Mint/teal** = beneficial sites | **Slate** = neutral sites",
                 "epistasis": (
                     f"**Color ramp (indigo → teal → emerald → gold)** = best Pred Δ_epi "
                     f"({payload['epi_range'][0]:+.2f} to {payload['epi_range'][1]:+.2f})"
@@ -757,13 +881,11 @@ def render_candidates_and_viewer(
                 "gb1": "**Blue** ribbon = IgG-Fc partner chain (Chain A).",
             }[dataset_key]
             st.caption(
-                f"PDB `{pdb_name}` ({n_unique_sites} 2nd-shell site(s)) | **Red** = 1st-shell `{mut_a_label}` | "
-                f"{mode_note} (`★` = true rescue) | {context_note}"
+                f"PDB `{pdb_name}` ({n_unique_sites} alterable 2nd-shell site(s)) | **Hover any highlighted residue** for advantageous mutations | "
+                f"**Red** = 1st-shell `{mut_a_label}` | {mode_note} (`★` = true rescue) | {context_note}"
             )
 
     # Fragment-synced Deep-Dive Analytics row (tracks focused 2nd-shell position immediately)
-    focused_pos_b = int(insp["pos_b"])
-    focused_wt_b = str(insp["wt_b"])
     col_aa, col_cmp = st.columns(2)
 
     with col_aa:

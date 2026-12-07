@@ -2,9 +2,9 @@
 
 Registers a single ``st.components.v2.component`` at module import time so the
 WebGL crystal-structure model loads once per PDB file and updates residue
-highlights, coloring modes, hover tooltips, pocket surfaces, labels, and
-multi-candidate distance cylinders in place without reloading the model or
-resetting the camera.
+highlights, coloring modes, rich per-site hover tables, pocket surfaces,
+labels, and multi-candidate distance cylinders in place without reloading the
+model or resetting the camera.
 """
 
 from __future__ import annotations
@@ -35,6 +35,9 @@ _EPI_RAMP_RGB: List[Tuple[int, int, int]] = [
     (253, 231, 37),   # high delta_epi (bright gold)
 ]
 
+ADVANTAGE_EPI_THRESHOLD = 0.05
+ADVANTAGE_GAIN_THRESHOLD = 0.05
+
 
 def _interp_epi_hex(value: float, vmin: float, vmax: float) -> str:
     """Map a scalar predicted delta_epi value onto a Viridis-inspired hex color."""
@@ -50,6 +53,65 @@ def _interp_epi_hex(value: float, vmin: float, vmax: float) -> str:
     g = int(round(_EPI_RAMP_RGB[lo][1] * (1.0 - frac) + _EPI_RAMP_RGB[hi][1] * frac))
     b = int(round(_EPI_RAMP_RGB[lo][2] * (1.0 - frac) + _EPI_RAMP_RGB[hi][2] * frac))
     return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def summarize_second_shell_sites(ranked_df: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate all ranked 2nd-shell mutations into one summary row per unique residue position.
+
+    Each row reports the best predicted mutation, count of advantageous substitutions
+    (positive epistasis ``pred_delta_epi > 0.05`` or predicted fitness gain over ``y_a``),
+    compact preview of beneficial mutant amino acids, and structural distances.
+    """
+    if ranked_df.empty:
+        return pd.DataFrame()
+
+    rows: List[Dict[str, Any]] = []
+    for pos_b, grp in ranked_df.groupby("pos_b", sort=False):
+        g = grp.sort_values("pred_y_ab", ascending=False, kind="mergesort").reset_index(drop=True)
+        best = g.iloc[0]
+        y_a_val = float(best["y_a"])
+        gain_series = g["pred_y_ab"] - y_a_val
+        adv_mask = (g["pred_delta_epi"] > ADVANTAGE_EPI_THRESHOLD) | (gain_series > ADVANTAGE_GAIN_THRESHOLD)
+        adv_g = g[adv_mask]
+
+        if not adv_g.empty:
+            top_aas = [str(aa) for aa in adv_g["mut_b"].tolist()[:6]]
+            extra = len(adv_g) - len(top_aas)
+            adv_preview = ", ".join(top_aas) + (f" (+{extra})" if extra > 0 else "")
+        else:
+            adv_preview = "—"
+
+        rows.append(
+            {
+                "pos_b": int(pos_b),
+                "wt_b": str(best["wt_b"]),
+                "site_label": f"{best['wt_b']}{int(pos_b)}",
+                "best_mut": str(best["rescue_mut"]),
+                "best_mut_rank": int(best["rank"]),
+                "best_pred_delta_epi": float(g["pred_delta_epi"].max()),
+                "best_mut_pred_delta_epi": float(best["pred_delta_epi"]),
+                "best_pred_y_ab": float(best["pred_y_ab"]),
+                "best_gain_vs_ya": float(best["pred_y_ab"] - y_a_val),
+                "y_a": y_a_val,
+                "n_advantageous": int(adv_mask.sum()),
+                "n_tested": int(len(g)),
+                "adv_ratio_label": f"{int(adv_mask.sum())} / {int(len(g))}",
+                "top_beneficial_aas": adv_preview,
+                "cb_dist_A": float(best["cb_dist_A"]),
+                "dist_site_b_A": float(best["dist_site_b_A"]),
+                "n_true_rescues": int(g["exp_is_rescue"].sum()),
+                "has_true_rescue": int(g["exp_is_rescue"].sum() > 0),
+                "best_exp_y_ab": float(g["exp_y_ab"].max()),
+            }
+        )
+
+    out = pd.DataFrame(rows).sort_values(
+        ["best_pred_y_ab", "n_advantageous", "best_pred_delta_epi"],
+        ascending=[False, False, False],
+        kind="mergesort",
+    ).reset_index(drop=True)
+    out.insert(0, "site_rank", np.arange(1, len(out) + 1))
+    return out
 
 
 def _strip_pdb_for_viewer(raw_pdb_text: str, keep_chains: Tuple[str, ...]) -> str:
@@ -127,6 +189,10 @@ def build_viewer_payload(
     mut_a: str,
     meta: Dict[str, Any],
     pdb_path: Path,
+    full_ranked_df: Optional[pd.DataFrame] = None,
+    display_pos_b: Optional[Sequence[int]] = None,
+    focused_pos_b_override: Optional[int] = None,
+    compared_pos_b: Optional[Sequence[int]] = None,
     ligand_cfg: Optional[Dict[str, Any]] = None,
     compared_indices: Optional[Sequence[int]] = None,
     color_mode: str = "rank",
@@ -140,7 +206,7 @@ def build_viewer_payload(
     spin_enabled: bool = False,
     recenter_seq: int = 0,
 ) -> Dict[str, Any]:
-    """Build JSON payload describing the 1st-shell site, all Top-K 2nd-shell sites, and compare sites."""
+    """Build JSON payload describing the 1st-shell site, all alterable 2nd-shell sites, and rich hover mutations."""
     protein = DATASET_TO_PROTEIN[dataset_key]
     chain_id = str(meta["chain_id"])
     partner_chain_id = str(meta["partner_chain_id"]) if protein == "gb1" else None
@@ -155,16 +221,63 @@ def build_viewer_payload(
     )
     coords: Dict[int, List[float]] = pdb_cache["cb_ca_coords"]
 
+    # Source dataframe for per-site advantageous mutation breakdown on hover
+    source_df = full_ranked_df if (full_ranked_df is not None and not full_ranked_df.empty) else top_df
     clamped_idx = max(0, min(int(focused_idx), len(top_df) - 1))
     insp = top_df.iloc[clamped_idx]
-    focused_pos_b = int(insp["pos_b"])
+    y_a_val = float(insp["y_a"])
+    dist_site_a = float(insp["dist_site_a_A"]) if "dist_site_a_A" in insp else 0.0
+
+    if focused_pos_b_override is not None:
+        focused_pos_b = int(focused_pos_b_override)
+        sub_focus = source_df[source_df["pos_b"] == focused_pos_b]
+        if not sub_focus.empty:
+            insp = sub_focus.sort_values("pred_y_ab", ascending=False, kind="mergesort").iloc[0]
+    else:
+        focused_pos_b = int(insp["pos_b"])
+
     pdb_res_a = int(dms_to_pdb[pos_a])
     pdb_res_focused = int(dms_to_pdb[focused_pos_b])
 
-    # Additional multi-selected comparison candidates (distinct positions from focused)
+    # Determine which unique 2nd-shell positions to highlight simultaneously
+    if display_pos_b is not None:
+        ordered_positions = [int(p) for p in dict.fromkeys(display_pos_b)]
+    else:
+        ordered_positions = [int(p) for p in dict.fromkeys(top_df["pos_b"].astype(int).tolist())]
+    if focused_pos_b not in ordered_positions:
+        ordered_positions.insert(0, focused_pos_b)
+
+    # Multi-selected comparison candidates (distinct positions from focused)
     compared_candidates: List[Dict[str, Any]] = []
     compared_pos_set = set()
-    if compared_indices:
+    if compared_pos_b:
+        for cpb_raw in compared_pos_b:
+            cpb = int(cpb_raw)
+            if cpb == focused_pos_b or cpb in compared_pos_set:
+                continue
+            sub_c = source_df[source_df["pos_b"] == cpb]
+            if sub_c.empty:
+                continue
+            crow = sub_c.sort_values("pred_y_ab", ascending=False, kind="mergesort").iloc[0]
+            pdb_cpb = int(dms_to_pdb[cpb])
+            if pdb_cpb not in coords:
+                continue
+            compared_pos_set.add(cpb)
+            if cpb not in ordered_positions:
+                ordered_positions.append(cpb)
+            compared_candidates.append(
+                {
+                    "rank": int(crow["rank"]),
+                    "pos_b": cpb,
+                    "pdb_res": pdb_cpb,
+                    "label": str(crow["rescue_mut"]),
+                    "cb_dist": float(crow["cb_dist_A"]),
+                    "pred_delta_epi": float(crow["pred_delta_epi"]),
+                    "exp_is_rescue": int(crow["exp_is_rescue"]) == 1,
+                    "xyz": coords[pdb_cpb],
+                }
+            )
+    elif compared_indices:
         for raw_idx in compared_indices:
             ci = int(raw_idx)
             if ci < 0 or ci >= len(top_df) or ci == clamped_idx:
@@ -190,47 +303,79 @@ def build_viewer_payload(
                 }
             )
 
-    # Aggregate Top-K candidates by unique 2nd-shell position so all sites render simultaneously
-    grouped_sites: Dict[int, Dict[str, Any]] = {}
-    for _, row in top_df.iterrows():
-        pb = int(row["pos_b"])
+    # Build rich per-site payloads including advantageous mutation lists for 3D hover tooltips
+    second_shell_sites: List[Dict[str, Any]] = []
+    for site_idx, pb in enumerate(ordered_positions, start=1):
         pdb_pb = int(dms_to_pdb[pb])
         if pdb_pb not in coords:
             continue
-        rank_val = int(row["rank"])
-        mut_label = str(row["rescue_mut"])
-        is_res = int(row["exp_is_rescue"]) == 1
-        pred_epi = float(row["pred_delta_epi"])
-        if pb not in grouped_sites:
-            sub_cls = substrate_class_by_pos.get(pb, "Non-rescue") if substrate_class_by_pos else None
-            grouped_sites[pb] = {
+        grp = source_df[source_df["pos_b"] == pb].sort_values(
+            "pred_y_ab", ascending=False, kind="mergesort"
+        ).reset_index(drop=True)
+        if grp.empty:
+            continue
+
+        best_row = grp.iloc[0]
+        gains = grp["pred_y_ab"] - float(best_row["y_a"])
+        adv_mask = (grp["pred_delta_epi"] > ADVANTAGE_EPI_THRESHOLD) | (gains > ADVANTAGE_GAIN_THRESHOLD)
+        n_adv = int(adv_mask.sum())
+        n_tested = int(len(grp))
+        n_res = int(grp["exp_is_rescue"].sum())
+
+        # Prioritize advantageous mutations in hover table; fall back to top 4 overall if none pass threshold
+        hover_src = grp[adv_mask] if n_adv > 0 else grp.head(4)
+        hover_muts: List[Dict[str, Any]] = []
+        for _, mrow in hover_src.head(7).iterrows():
+            m_gain = float(mrow["pred_y_ab"]) - float(mrow["y_a"])
+            m_epi = float(mrow["pred_delta_epi"])
+            hover_muts.append(
+                {
+                    "mut": str(mrow["rescue_mut"]),
+                    "mut_aa": str(mrow["mut_b"]),
+                    "rank": int(mrow["rank"]),
+                    "pred_delta_epi": round(m_epi, 3),
+                    "pred_y_ab": round(float(mrow["pred_y_ab"]), 3),
+                    "fitness_gain": round(m_gain, 3),
+                    "exp_is_rescue": int(mrow["exp_is_rescue"]) == 1,
+                    "is_advantageous": bool(
+                        m_epi > ADVANTAGE_EPI_THRESHOLD or m_gain > ADVANTAGE_GAIN_THRESHOLD
+                    ),
+                }
+            )
+
+        sub_cls = substrate_class_by_pos.get(pb, "Non-rescue") if substrate_class_by_pos else None
+        top_muts = [str(m) for m in grp["rescue_mut"].tolist()[:6]]
+        star = " ★" if n_res > 0 else ""
+        if n_adv > 0:
+            short_label = f"{best_row['wt_b']}{pb} (+{n_adv} adv){star}"
+        else:
+            short_label = f"{best_row['wt_b']}{pb} ({best_row['rescue_mut']}){star}"
+
+        second_shell_sites.append(
+            {
+                "site_rank": site_idx,
                 "pos_b": pb,
                 "pdb_res": pdb_pb,
-                "wt_b": str(row["wt_b"]),
-                "best_rank": rank_val,
-                "top_muts": [mut_label],
-                "best_pred_delta_epi": pred_epi,
-                "cb_dist": float(row["cb_dist_A"]),
-                "dist_site_b": float(row["dist_site_b_A"]),
-                "has_true_rescue": is_res,
+                "wt_b": str(best_row["wt_b"]),
+                "best_rank": int(best_row["rank"]),
+                "best_mut": str(best_row["rescue_mut"]),
+                "top_muts": top_muts,
+                "hover_muts": hover_muts,
+                "n_advantageous": n_adv,
+                "n_tested": n_tested,
+                "n_true_rescues": n_res,
+                "best_pred_delta_epi": float(grp["pred_delta_epi"].max()),
+                "best_pred_y_ab": float(best_row["pred_y_ab"]),
+                "cb_dist": float(best_row["cb_dist_A"]),
+                "dist_site_b": float(best_row["dist_site_b_A"]),
+                "has_true_rescue": n_res > 0,
                 "substrate_class": sub_cls,
                 "xyz": coords[pdb_pb],
                 "is_focused": pb == focused_pos_b,
                 "is_compared": pb in compared_pos_set,
+                "short_label": short_label,
             }
-        else:
-            site = grouped_sites[pb]
-            if mut_label not in site["top_muts"]:
-                site["top_muts"].append(mut_label)
-            if pred_epi > float(site["best_pred_delta_epi"]):
-                site["best_pred_delta_epi"] = pred_epi
-            if is_res:
-                site["has_true_rescue"] = True
-
-    second_shell_sites: List[Dict[str, Any]] = sorted(
-        grouped_sites.values(),
-        key=lambda s: int(s["best_rank"]),
-    )
+        )
 
     epi_vals = [float(s["best_pred_delta_epi"]) for s in second_shell_sites]
     epi_min = min(epi_vals) if epi_vals else 0.0
@@ -238,12 +383,6 @@ def build_viewer_payload(
 
     effective_color_mode = color_mode if (color_mode != "substrate" or protein == "ctxm14") else "rank"
     for site in second_shell_sites:
-        muts = site["top_muts"]
-        star = " ★" if site["has_true_rescue"] else ""
-        if len(muts) == 1:
-            site["short_label"] = f"#{site['best_rank']} {muts[0]}{star}"
-        else:
-            site["short_label"] = f"#{site['best_rank']} {site['wt_b']}{site['pos_b']} ({len(muts)} muts){star}"
         site["epi_color"] = _interp_epi_hex(float(site["best_pred_delta_epi"]), epi_min, epi_max)
         sub_cls = site.get("substrate_class") or "Non-rescue"
         site["substrate_color"] = _SUBSTRATE_CLASS_COLORS.get(sub_cls, "#90A4AE")
@@ -252,7 +391,12 @@ def build_viewer_payload(
         elif effective_color_mode == "substrate":
             site["display_color"] = site["substrate_color"]
         else:
-            site["display_color"] = "#81C784" if site["has_true_rescue"] else "#4DB6AC"
+            if site["has_true_rescue"]:
+                site["display_color"] = "#81C784"
+            elif site["n_advantageous"] > 0:
+                site["display_color"] = "#4DB6AC"
+            else:
+                site["display_color"] = "#78909C"
 
     ligand_payload: Optional[Dict[str, Any]] = None
     if protein == "ctxm14" and ligand_cfg is not None:
@@ -286,6 +430,7 @@ def build_viewer_payload(
         else []
     )
 
+    focused_site_info = next((s for s in second_shell_sites if s["pos_b"] == focused_pos_b), None)
     return {
         "pdb_key": f"{dataset_key}::{pdb_cache['pdb_name']}",
         "pdb_name": pdb_cache["pdb_name"],
@@ -301,6 +446,8 @@ def build_viewer_payload(
             "pos_a": int(pos_a),
             "pdb_res": pdb_res_a,
             "label": f"{wt_a}{pos_a}{mut_a}",
+            "y_a": round(y_a_val, 3),
+            "dist_site_a": round(dist_site_a, 2),
             "xyz": coords[pdb_res_a],
         },
         "focused": {
@@ -308,6 +455,8 @@ def build_viewer_payload(
             "pos_b": focused_pos_b,
             "pdb_res": pdb_res_focused,
             "label": str(insp["rescue_mut"]),
+            "site_label": f"{insp['wt_b']}{focused_pos_b}",
+            "n_advantageous": int(focused_site_info["n_advantageous"]) if focused_site_info else 0,
             "cb_dist": float(insp["cb_dist_A"]),
             "pred_delta_epi": float(insp["pred_delta_epi"]),
             "exp_is_rescue": int(insp["exp_is_rescue"]) == 1,
@@ -355,25 +504,82 @@ _VIEWER_CSS = """
   top: 10px;
   right: 10px;
   z-index: 25;
-  max-width: 240px;
-  padding: 8px 10px;
-  border-radius: 6px;
+  width: 288px;
+  max-width: calc(100% - 20px);
+  padding: 9px 11px;
+  border-radius: 7px;
   font-family: var(--st-font, system-ui, -apple-system, sans-serif);
   font-size: 11.5px;
-  line-height: 1.4;
+  line-height: 1.38;
   color: #f1f5f9;
-  background: rgba(15, 23, 42, 0.92);
-  border: 1px solid rgba(148, 163, 184, 0.35);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+  background: rgba(11, 17, 32, 0.94);
+  border: 1px solid rgba(105, 240, 174, 0.42);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.48);
   pointer-events: none;
+}
+.fp-mol-viewer-shell .fp-mol-hover-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 3px;
 }
 .fp-mol-viewer-shell .fp-mol-hover-title {
   font-weight: 700;
+  font-size: 12.5px;
   color: #69f0ae;
-  margin-bottom: 2px;
 }
-.fp-mol-viewer-shell .fp-mol-hover-meta {
+.fp-mol-viewer-shell .fp-mol-hover-title.fp-first-shell {
+  color: #ff6b6b;
+}
+.fp-mol-viewer-shell .fp-mol-hover-dist {
+  font-size: 11px;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+.fp-mol-viewer-shell .fp-mol-hover-sub {
+  font-size: 11px;
   color: #cbd5e1;
+  margin-bottom: 6px;
+}
+.fp-mol-viewer-shell .fp-mol-hover-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+  margin-bottom: 5px;
+}
+.fp-mol-viewer-shell .fp-mol-hover-table th {
+  text-align: left;
+  font-size: 10px;
+  font-weight: 600;
+  color: #94a3b8;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.25);
+  padding: 2px 3px 3px 0;
+}
+.fp-mol-viewer-shell .fp-mol-hover-table td {
+  font-size: 11px;
+  padding: 2px 3px 2px 0;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.10);
+}
+.fp-mol-viewer-shell .fp-mol-hover-table td.fp-num,
+.fp-mol-viewer-shell .fp-mol-hover-table th.fp-num {
+  text-align: right;
+}
+.fp-mol-viewer-shell .fp-pos-val {
+  color: #69f0ae;
+  font-weight: 600;
+}
+.fp-mol-viewer-shell .fp-neg-val {
+  color: #94a3b8;
+}
+.fp-mol-viewer-shell .fp-star-badge {
+  color: #fbbf24;
+  font-weight: 700;
+}
+.fp-mol-viewer-shell .fp-mol-hover-foot {
+  font-size: 10.5px;
+  color: #94a3b8;
+  margin-top: 3px;
 }
 .fp-mol-viewer-shell .fp-mol-status {
   position: absolute;
@@ -473,34 +679,124 @@ function buildFocusSelection(data, includeAllSecondShell) {
   return { chain: data.chain_id, resi };
 }
 
-function showHoverCard(hoverEl, site) {
-  if (!hoverEl) return;
+function fmtSigned(v, digits = 2) {
+  const n = Number(v);
+  return (n >= 0 ? "+" : "") + n.toFixed(digits);
+}
+
+function showFirstShellHoverCard(hoverEl, fs) {
+  if (!hoverEl || !fs) return;
   hoverEl.textContent = "";
+
+  const hdr = document.createElement("div");
+  hdr.className = "fp-mol-hover-header";
+  const title = document.createElement("div");
+  title.className = "fp-mol-hover-title fp-first-shell";
+  title.textContent = `1st-shell: ${fs.label}`;
+  const dist = document.createElement("div");
+  dist.className = "fp-mol-hover-dist";
+  dist.textContent = `${fs.dist_site_a.toFixed(2)} Å to site`;
+  hdr.appendChild(title);
+  hdr.appendChild(dist);
+
+  const sub = document.createElement("div");
+  sub.className = "fp-mol-hover-sub";
+  sub.textContent = `Deleterious query mutation • y_A = ${fmtSigned(fs.y_a, 2)} (log10)`;
+
+  hoverEl.appendChild(hdr);
+  hoverEl.appendChild(sub);
+  hoverEl.hidden = false;
+}
+
+function showSiteHoverCard(hoverEl, site) {
+  if (!hoverEl || !site) return;
+  hoverEl.textContent = "";
+
+  const hdr = document.createElement("div");
+  hdr.className = "fp-mol-hover-header";
   const title = document.createElement("div");
   title.className = "fp-mol-hover-title";
-  const star = site.has_true_rescue ? " ★ True Rescue" : "";
-  title.textContent = `${site.wt_b}${site.pos_b} (Best #${site.best_rank})${star}`;
+  title.textContent = `${site.wt_b}${site.pos_b} (Site #${site.site_rank})`;
+  const dist = document.createElement("div");
+  dist.className = "fp-mol-hover-dist";
+  dist.textContent = `Cβ–Cβ ${site.cb_dist.toFixed(2)} Å`;
+  hdr.appendChild(title);
+  hdr.appendChild(dist);
 
-  const muts = document.createElement("div");
-  muts.className = "fp-mol-hover-meta";
-  const mutPreview = site.top_muts.slice(0, 4).join(", ") + (site.top_muts.length > 4 ? ", …" : "");
-  muts.textContent = `Top-K muts: ${mutPreview}`;
-
-  const metrics = document.createElement("div");
-  metrics.className = "fp-mol-hover-meta";
-  const sign = site.best_pred_delta_epi >= 0 ? "+" : "";
-  metrics.textContent = `Best Δ̂_epi: ${sign}${site.best_pred_delta_epi.toFixed(3)} • Cβ–Cβ: ${site.cb_dist.toFixed(2)} Å`;
-
-  hoverEl.appendChild(title);
-  hoverEl.appendChild(muts);
-  hoverEl.appendChild(metrics);
-
-  if (site.substrate_class) {
-    const sub = document.createElement("div");
-    sub.className = "fp-mol-hover-meta";
-    sub.textContent = `Substrate class: ${site.substrate_class}`;
-    hoverEl.appendChild(sub);
+  const sub = document.createElement("div");
+  sub.className = "fp-mol-hover-sub";
+  const parts = [`${site.n_advantageous}/${site.n_tested} advantageous`];
+  if (site.n_true_rescues > 0) {
+    parts.push(`${site.n_true_rescues} ★ rescue${site.n_true_rescues === 1 ? "" : "s"}`);
   }
+  if (site.substrate_class) {
+    parts.push(site.substrate_class);
+  }
+  sub.textContent = parts.join(" • ");
+
+  hoverEl.appendChild(hdr);
+  hoverEl.appendChild(sub);
+
+  const muts = site.hover_muts || [];
+  if (muts.length > 0) {
+    const tbl = document.createElement("table");
+    tbl.className = "fp-mol-hover-table";
+
+    const thead = document.createElement("thead");
+    const hrow = document.createElement("tr");
+    const cols = [
+      { text: "Mutation", cls: "" },
+      { text: "Δ̂_epi", cls: "fp-num" },
+      { text: "Gain vs y_A", cls: "fp-num" },
+      { text: "Hit", cls: "fp-num" },
+    ];
+    for (const c of cols) {
+      const th = document.createElement("th");
+      th.textContent = c.text;
+      if (c.cls) th.className = c.cls;
+      hrow.appendChild(th);
+    }
+    thead.appendChild(hrow);
+    tbl.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    for (const m of muts) {
+      const tr = document.createElement("tr");
+
+      const tdMut = document.createElement("td");
+      tdMut.textContent = m.mut;
+      tdMut.style.fontWeight = "600";
+
+      const tdEpi = document.createElement("td");
+      tdEpi.className = "fp-num " + (m.pred_delta_epi > 0.05 ? "fp-pos-val" : "fp-neg-val");
+      tdEpi.textContent = fmtSigned(m.pred_delta_epi, 2);
+
+      const tdGain = document.createElement("td");
+      tdGain.className = "fp-num " + (m.fitness_gain > 0.05 ? "fp-pos-val" : "fp-neg-val");
+      tdGain.textContent = fmtSigned(m.fitness_gain, 2);
+
+      const tdTag = document.createElement("td");
+      tdTag.className = "fp-num" + (m.exp_is_rescue ? " fp-star-badge" : "");
+      tdTag.textContent = m.exp_is_rescue ? "★" : m.is_advantageous ? "↑" : "·";
+
+      tr.appendChild(tdMut);
+      tr.appendChild(tdEpi);
+      tr.appendChild(tdGain);
+      tr.appendChild(tdTag);
+      tbody.appendChild(tr);
+    }
+    tbl.appendChild(tbody);
+    hoverEl.appendChild(tbl);
+  }
+
+  const foot = document.createElement("div");
+  foot.className = "fp-mol-hover-foot";
+  const extra = Math.max(0, (site.n_advantageous || 0) - muts.length);
+  foot.textContent =
+    extra > 0
+      ? `+${extra} more advantageous • Click residue to inspect all ${site.n_tested}`
+      : `Click residue to lock focus & inspect all ${site.n_tested} substitutions`;
+  hoverEl.appendChild(foot);
   hoverEl.hidden = false;
 }
 
@@ -519,6 +815,9 @@ function applyScene(state, data) {
     viewer.clear();
     viewer.setBackgroundColor("0x0e1117");
     viewer.addModel(data.pdb_text, "pdb");
+    if (typeof viewer.setHoverDuration === "function") {
+      viewer.setHoverDuration(120);
+    }
     state.loadedPdbKey = data.pdb_key;
     state.surfaceActive = false;
   } else {
@@ -606,15 +905,16 @@ function applyScene(state, data) {
 
   const [ax, ay, az] = data.first_shell.xyz;
 
-  // Render all Top-K 2nd-shell positions simultaneously
+  // Render all alterable 2nd-shell positions simultaneously
   for (const site of data.second_shell_sites) {
     if (!site.is_focused && !site.is_compared) {
       const siteColor = site.display_color || "#4DB6AC";
+      const hasAdv = (site.n_advantageous || 0) > 0;
       viewer.addStyle(
         { chain: data.chain_id, resi: site.pdb_res },
         {
-          stick: { color: siteColor, radius: 0.20 },
-          sphere: { color: siteColor, scale: 0.24 },
+          stick: { color: siteColor, radius: hasAdv ? 0.22 : 0.16 },
+          sphere: { color: siteColor, scale: hasAdv ? 0.26 : 0.20 },
         }
       );
       if (data.show_all_distances && site.xyz) {
@@ -637,7 +937,7 @@ function applyScene(state, data) {
       }
     }
 
-    // Click and hover interactivity on all displayed 2nd-shell sites
+    // Fast click + rich hover breakdown on every highlighted 2nd-shell residue
     viewer.setClickable({ chain: data.chain_id, resi: site.pdb_res }, true, () => {
       if (typeof state.setTriggerValue === "function") {
         state.setTriggerValue("clicked_pos_b", site.pos_b);
@@ -646,12 +946,12 @@ function applyScene(state, data) {
     viewer.setHoverable(
       { chain: data.chain_id, resi: site.pdb_res },
       true,
-      () => showHoverCard(state.hoverEl, site),
+      () => showSiteHoverCard(state.hoverEl, site),
       () => hideHoverCard(state.hoverEl)
     );
   }
 
-  // Multi-selected comparison candidates: vivid gold + gold dashed Cb-Cb cylinder
+  // Multi-selected comparison sites: vivid gold + gold dashed Cb-Cb cylinder
   if (data.compared && data.compared.length > 0) {
     for (const c of data.compared) {
       const [cx, cy, cz] = c.xyz;
@@ -670,7 +970,7 @@ function applyScene(state, data) {
         color: "#FFD54F",
       });
       const star = c.exp_is_rescue ? " ★" : "";
-      viewer.addLabel(`#${c.rank} Compare: ${c.label}${star}`, {
+      viewer.addLabel(`Compare: ${c.label}${star}`, {
         position: { x: cx, y: cy, z: cz },
         backgroundColor: "#F59E0B",
         fontColor: "#0e1117",
@@ -711,7 +1011,8 @@ function applyScene(state, data) {
       color: "#ECEFF1",
     });
     const star = f.exp_is_rescue ? " ★" : "";
-    viewer.addLabel(`#${f.rank} 2nd-shell: ${f.label}${star}`, {
+    const advTag = f.n_advantageous > 1 ? ` (+${f.n_advantageous} adv)` : "";
+    viewer.addLabel(`2nd-shell: ${f.label}${advTag}${star}`, {
       position: { x: bx, y: by, z: bz },
       backgroundColor: "#009E73",
       fontColor: "white",
@@ -727,13 +1028,19 @@ function applyScene(state, data) {
     });
   }
 
-  // Deleterious 1st-shell mutation: bold red
+  // Deleterious 1st-shell mutation: bold red + hover card
   viewer.addStyle(
     { chain: data.chain_id, resi: data.first_shell.pdb_res },
     {
       stick: { color: "#FF3B30", radius: 0.30 },
       sphere: { color: "#FF3B30", scale: 0.34 },
     }
+  );
+  viewer.setHoverable(
+    { chain: data.chain_id, resi: data.first_shell.pdb_res },
+    true,
+    () => showFirstShellHoverCard(state.hoverEl, data.first_shell),
+    () => hideHoverCard(state.hoverEl)
   );
   viewer.addLabel(`1st-shell: ${data.first_shell.label}`, {
     position: { x: ax, y: ay, z: az },
@@ -778,11 +1085,14 @@ function applyScene(state, data) {
   viewer.render();
 
   const nSites = data.second_shell_sites ? data.second_shell_sites.length : 0;
+  const nAdvSites = data.second_shell_sites
+    ? data.second_shell_sites.filter((s) => (s.n_advantageous || 0) > 0).length
+    : 0;
   const nCmp = data.compared ? data.compared.length : 0;
   const cmpNote = nCmp > 0 ? ` • +${nCmp} compared` : "";
   if (state.statusEl) {
     state.statusEl.classList.remove("fp-error");
-    state.statusEl.textContent = `${data.pdb_name} • ${nSites} 2nd-shell site${nSites === 1 ? "" : "s"}${cmpNote} • hover or click residue`;
+    state.statusEl.textContent = `${data.pdb_name} • ${nSites} alterable site${nSites === 1 ? "" : "s"} (${nAdvSites} beneficial)${cmpNote} • hover for mutations`;
   }
 }
 

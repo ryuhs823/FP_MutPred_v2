@@ -332,10 +332,16 @@ def test_streamlit_demo_headless_smoke() -> None:
     at.run()
     assert not at.exception, f"Streamlit demo error on default dataset: {at.exception}"
 
-    # Exercise fragment-local viewer controls (focus selectbox, color modes, overlay toggles, recenter button)
+    # Exercise fragment-local viewer controls (by_site + all_muts modes, focus selectbox, color modes, overlays, recenter)
     at.selectbox(key="focus_cand_select").select(1).run()
-    assert not at.exception, f"Error changing focus_cand_select: {at.exception}"
+    assert not at.exception, f"Error changing focus_cand_select in by_site mode: {at.exception}"
     assert at.session_state["focused_cand_idx"] == 1
+
+    at.segmented_control(key="table_view_mode").set_value("all_muts").run()
+    assert not at.exception, f"Error switching table_view_mode to all_muts: {at.exception}"
+
+    at.segmented_control(key="table_view_mode").set_value("by_site").run()
+    assert not at.exception, f"Error switching table_view_mode back to by_site: {at.exception}"
 
     at.segmented_control(key="viewer_color_mode").set_value("substrate").run()
     assert not at.exception, f"Error switching color_mode to substrate: {at.exception}"
@@ -395,7 +401,35 @@ def test_mol3d_viewer_payload_simultaneous_residues() -> None:
         build_position_aa_profile_option,
         build_topk_curve_option,
     )
-    from app.mol3d_viewer import build_viewer_payload, load_pdb_structure_cache
+    from app.mol3d_viewer import (
+        build_viewer_payload,
+        load_pdb_structure_cache,
+        summarize_second_shell_sites,
+    )
+
+    # Verify site-level aggregation eliminates duplicate positions and populates advantageous hover mutations
+    amp_ranked = demo.cached_rank_second_shell_rescues("ctxm14_amp", "pytorch_seq_plus_3d", pos_a=105, mut_a="W")
+    amp_sites = summarize_second_shell_sites(amp_ranked)
+    assert len(amp_sites) == amp_ranked["pos_b"].nunique() == 3
+    assert int(amp_sites.loc[amp_sites["pos_b"] == 106, "n_advantageous"].iloc[0]) > 5
+
+    amp_payload = build_viewer_payload(
+        dataset_key="ctxm14_amp",
+        top_df=amp_ranked.head(10),
+        focused_idx=0,
+        pos_a=105,
+        wt_a="Y",
+        mut_a="W",
+        meta=demo.load_protein_meta()["ctxm14"],
+        pdb_path=demo.get_viewer_pdb_path("ctxm14_amp"),
+        full_ranked_df=amp_ranked,
+        display_pos_b=amp_sites["pos_b"].tolist(),
+        focused_pos_b_override=106,
+        ligand_cfg=demo.CTXM14_LIGAND_VIEWER_CFG["ctxm14_amp"],
+    )
+    site_106 = next(s for s in amp_payload["second_shell_sites"] if s["pos_b"] == 106)
+    assert len(site_106["hover_muts"]) >= 5
+    assert all("fitness_gain" in m and "pred_delta_epi" in m for m in site_106["hover_muts"])
 
     meta_all = demo.load_protein_meta()
 
