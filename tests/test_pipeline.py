@@ -1,0 +1,420 @@
+"""Unit tests for shell annotation, epistasis math, rescue labels, and split leakage."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.data_utils import (
+    PROCESSED_COLUMNS,
+    TAU_DEL,
+    TAU_RESCUE,
+    annotate_ctxm14_shells,
+    annotate_gb1_shells,
+    annotate_trpb_shells,
+    assign_shell,
+    compute_epistasis,
+    orient_and_standardize,
+)
+from src.splits import (
+    held_out_pairs_split,
+    held_out_rescue_split,
+    verify_held_out_pairs_no_leakage,
+    verify_held_out_rescue_no_leakage,
+)
+
+RAW_DIR = Path("data/raw")
+
+
+def test_assign_shell_boundaries() -> None:
+    assert assign_shell(0.0) == "1st"
+    assert assign_shell(4.999) == "1st"
+    assert assign_shell(5.0) == "2nd"
+    assert assign_shell(9.0) == "2nd"
+    assert assign_shell(9.001) == "distal"
+
+
+def test_epistasis_math_and_rescue_labeling() -> None:
+    # Exact formula: delta_epi = y_ab - (y_a + y_b - y_wt)
+    assert np.isclose(compute_epistasis(y_ab=-0.1, y_a=-0.8, y_b=-0.2, y_wt=0.0), 0.9)
+    assert np.isclose(compute_epistasis(y_ab=0.5, y_a=0.2, y_b=0.3, y_wt=1.0), 1.0)
+
+    df = pd.DataFrame(
+        [
+            # 2nd listed before 1st -> should swap so pos_a=70 (1st), pos_b=104 (2nd), rescue=1
+            (104, 70, "N", "S", "D", "A", "2nd", "1st", 0.0, -0.05, -0.80, -0.10),
+            # deleterious 1st-shell NOT restored (y_ab <= tau_rescue) -> rescue=0
+            (70, 104, "S", "N", "A", "E", "1st", "2nd", 0.0, -0.80, -0.05, -0.20),
+            # deleterious 1st-shell with negative epistasis despite y_ab > tau_rescue -> rescue=0
+            (70, 104, "S", "N", "A", "K", "1st", "2nd", 0.0, -0.40, 0.50, -0.05),
+            # 2nd-2nd pair cannot be a 1st-shell rescue -> rescue=0
+            (238, 104, "G", "N", "S", "D", "2nd", "2nd", 0.0, -0.80, -0.05, -0.05),
+        ],
+        columns=[
+            "pos_a",
+            "pos_b",
+            "wt_a",
+            "wt_b",
+            "mut_a",
+            "mut_b",
+            "shell_a",
+            "shell_b",
+            "y_wt",
+            "y_a",
+            "y_b",
+            "y_ab",
+        ],
+    )
+    std = orient_and_standardize(df, dataset_name="test_ds")
+    assert list(std.columns) == PROCESSED_COLUMNS
+
+    # Row 0 (after sorting by pos_a, pos_b): pos_a=70, pos_b=104, mut_a=A, mut_b=D -> rescue=1
+    r_res = std[(std["pos_a"] == 70) & (std["pos_b"] == 104) & (std["mut_b"] == "D")].iloc[0]
+    assert r_res["shell_a"] == "1st" and r_res["shell_b"] == "2nd"
+    assert r_res["shell_pair"] == "1st-2nd"
+    assert np.isclose(r_res["delta_epi"], 0.75)
+    assert r_res["is_rescue"] == 1
+
+    # Row with y_ab = -0.20 <= TAU_RESCUE (-0.15) -> rescue=0
+    r_no1 = std[(std["pos_a"] == 70) & (std["mut_b"] == "E")].iloc[0]
+    assert r_no1["is_rescue"] == 0
+
+    # Row with delta_epi = -0.15 < 0 -> rescue=0
+    r_no2 = std[(std["pos_a"] == 70) & (std["mut_b"] == "K")].iloc[0]
+    assert r_no2["delta_epi"] < 0
+    assert r_no2["is_rescue"] == 0
+
+    # 2nd-2nd row oriented so pos_a=104 < pos_b=238, rescue=0
+    r_22 = std[std["shell_pair"] == "2nd-2nd"].iloc[0]
+    assert r_22["pos_a"] == 104 and r_22["pos_b"] == 238
+    assert r_22["is_rescue"] == 0
+
+
+def test_real_pdb_shell_annotations() -> None:
+    if not (RAW_DIR / "1YLT.pdb").exists():
+        pytest.skip("Raw PDB files not downloaded")
+
+    sh_ctxm, d_ctxm = annotate_ctxm14_shells(RAW_DIR / "1YLT.pdb")
+    assert sh_ctxm[70] == "1st" and d_ctxm[70] == 0.0
+    assert sh_ctxm[104] == "2nd" and 5.0 <= d_ctxm[104] <= 9.0
+    assert sh_ctxm[276] == "distal" and d_ctxm[276] > 9.0
+
+    sh_trpb, d_trpb = annotate_trpb_shells(RAW_DIR / "8VHH.pdb")
+    assert sh_trpb[228] == "1st" and d_trpb[228] < 5.0
+    assert sh_trpb[227] == "1st" and d_trpb[227] < 5.0
+    assert sh_trpb[184] == "2nd" and 5.0 <= d_trpb[184] <= 9.0
+    assert sh_trpb[183] == "distal" and d_trpb[183] > 9.0
+
+    sh_gb1, d_gb1 = annotate_gb1_shells(RAW_DIR / "1FCC.pdb")
+    assert len(sh_gb1) == 55
+    assert sum(v == "1st" for v in sh_gb1.values()) == 18
+    assert sum(v == "2nd" for v in sh_gb1.values()) == 21
+    assert sum(v == "distal" for v in sh_gb1.values()) == 16
+
+
+def test_leakage_detectors_catch_injected_leakage() -> None:
+    # Build tiny synthetic dataset and confirm leakage assertions fail when corrupted
+    rows = []
+    for p1, s1 in [(1, "1st"), (2, "1st"), (3, "1st")]:
+        for p2, s2 in [(10, "2nd"), (11, "2nd"), (12, "2nd")]:
+            for ma in ["A", "C", "D"]:
+                for mb in ["G", "H"]:
+                    yab = -0.05 if (ma in ("A", "C", "D") and mb == "G") else -0.9
+                    rows.append((p1, p2, "V", "L", ma, mb, s1, s2, 0.0, -0.8, -0.05, yab))
+    df = orient_and_standardize(
+        pd.DataFrame(
+            rows,
+            columns=[
+                "pos_a", "pos_b", "wt_a", "wt_b", "mut_a", "mut_b",
+                "shell_a", "shell_b", "y_wt", "y_a", "y_b", "y_ab",
+            ],
+        ),
+        dataset_name="synth",
+    )
+
+    s_pairs = held_out_pairs_split(df, seed=42)
+    verify_held_out_pairs_no_leakage(df, s_pairs)
+    # Inject a leaked test row into train_idx -> must raise AssertionError
+    bad_pairs = type(s_pairs)(
+        split_name=s_pairs.split_name,
+        train_idx=np.append(s_pairs.train_idx, s_pairs.test_idx[0]),
+        val_idx=s_pairs.val_idx,
+        test_idx=s_pairs.test_idx[1:],
+        metadata=s_pairs.metadata,
+    )
+    with pytest.raises(AssertionError):
+        verify_held_out_pairs_no_leakage(df, bad_pairs)
+
+    s_res = held_out_rescue_split(df, seed=42)
+    verify_held_out_rescue_no_leakage(df, s_res)
+    bad_res = type(s_res)(
+        split_name=s_res.split_name,
+        train_idx=np.append(s_res.train_idx, s_res.test_idx[0]),
+        val_idx=s_res.val_idx,
+        test_idx=s_res.test_idx[1:],
+        metadata=s_res.metadata,
+    )
+    with pytest.raises(AssertionError):
+        verify_held_out_rescue_no_leakage(df, bad_res)
+
+
+def test_cached_features_shapes_and_finite() -> None:
+    from src.features import GEOM_FEATURE_NAMES, TABULAR_FEATURE_NAMES, FeatureStore
+
+    cache_dir = Path("data/cache")
+    if not (cache_dir / "gb1_esm2.pt").exists():
+        pytest.skip("Feature cache not generated yet")
+
+    store = FeatureStore(cache_dir)
+    sample_frames = []
+    for name in ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1"]:
+        df = pd.read_csv(Path("data/processed") / f"{name}.csv").head(50)
+        sample_frames.append(df)
+        bundle = store.build_features(df)
+        bundle.verify_finite()
+        assert bundle.delta_h_a.shape == (len(df), 480)
+        assert bundle.delta_h_b.shape == (len(df), 480)
+        assert bundle.geom.shape == (len(df), len(GEOM_FEATURE_NAMES))
+        assert bundle.tabular.shape == (len(df), len(TABULAR_FEATURE_NAMES))
+        assert bundle.zero_shot_llr_sum.shape == (len(df),)
+        # Confirm shell_pair one-hot sums to exactly 1.0 per row
+        assert np.allclose(bundle.geom[:, 6:].sum(axis=1), 1.0)
+        # Confirm Cb-Cb and min_heavy_dist are strictly positive for distinct positions
+        assert (bundle.geom[:, 0] > 0.0).all()
+        assert (bundle.geom[:, 1] > 0.0).all()
+
+    # Multi-protein combined DataFrame (as used in LOPO)
+    multi_df = pd.concat(sample_frames, ignore_index=True)
+    multi_bundle = store.build_features(multi_df)
+    multi_bundle.verify_finite()
+    assert multi_bundle.delta_h_a.shape == (len(multi_df), 480)
+
+
+def test_metrics_and_baselines_end_to_end(tmp_path: Path) -> None:
+    from src.features import FeatureBundle
+    from src.metrics import evaluate_predictions, top_k_rescue_hit_rates
+    from src.models import AdditiveBaseline, LightGBMEpistasisModel, ZeroShotESM2Baseline
+
+    # Construct a controlled 2-query deleterious 1st-shell test frame
+    rows = []
+    for i, m2 in enumerate(["A", "C", "D", "E", "F", "G"]):
+        # Query 1: (70, A) rescued only by m2='G'
+        yab1 = -0.05 if m2 == "G" else -1.2
+        rows.append((70, 104, "S", "N", "A", m2, "1st", "2nd", 0.0, -0.9, -0.1, yab1))
+        # Query 2: (70, C) rescued only by m2='F'
+        yab2 = -0.02 if m2 == "F" else -1.1
+        rows.append((70, 104, "S", "N", "C", m2, "1st", "2nd", 0.0, -0.8, -0.1, yab2))
+
+    df = orient_and_standardize(
+        pd.DataFrame(
+            rows,
+            columns=[
+                "pos_a", "pos_b", "wt_a", "wt_b", "mut_a", "mut_b",
+                "shell_a", "shell_b", "y_wt", "y_a", "y_b", "y_ab",
+            ],
+        ),
+        dataset_name="synth_eval",
+    )
+
+    # Perfect rescue ranking -> AUROC=1, AUPRC=1, Top-1 & Top-5 = 1.0
+    perfect_scores = df["y_ab"].to_numpy()
+    m_perf = evaluate_predictions(df, y_ab_pred=perfect_scores, delta_epi_pred=df["delta_epi"].to_numpy())
+    assert np.isclose(m_perf["spearman_y_ab"], 1.0)
+    assert np.isclose(m_perf["rmse_y_ab"], 0.0)
+    assert np.isclose(m_perf["auroc"], 1.0)
+    assert np.isclose(m_perf["auprc"], 1.0)
+    assert np.isclose(m_perf["top5_hit_rate"], 1.0)
+    hits_1 = top_k_rescue_hit_rates(df, perfect_scores, ks=(1, 2))
+    assert np.isclose(hits_1[1], 1.0)
+
+    # Baseline interfaces & LightGBM save/load round-trip
+    rng = np.random.default_rng(42)
+    n = len(df)
+    dummy_bundle = FeatureBundle(
+        delta_h_a=rng.normal(size=(n, 16)).astype(np.float32),
+        delta_h_b=rng.normal(size=(n, 16)).astype(np.float32),
+        geom=rng.normal(size=(n, 12)).astype(np.float32),
+        tabular=rng.normal(size=(n, 98)).astype(np.float32),
+        zero_shot_llr_a=rng.normal(size=(n,)).astype(np.float32),
+        zero_shot_llr_b=rng.normal(size=(n,)).astype(np.float32),
+        zero_shot_llr_sum=rng.normal(size=(n,)).astype(np.float32),
+    )
+
+    p_add = AdditiveBaseline().predict(df)
+    assert np.allclose(p_add.delta_epi_pred, 0.0)
+    assert np.allclose(p_add.y_ab_pred, df["y_a"] + df["y_b"] - df["y_wt"])
+
+    p_zs = ZeroShotESM2Baseline().predict(df, dummy_bundle)
+    assert np.allclose(p_zs.y_ab_pred, dummy_bundle.zero_shot_llr_sum)
+    assert not p_zs.calibrated_y_ab
+
+    lgb_m = LightGBMEpistasisModel(seed=42, n_estimators=20, min_child_samples=2)
+    lgb_m.fit(dummy_bundle.tabular, df["delta_epi"].to_numpy())
+    p1 = lgb_m.predict(df, dummy_bundle)
+    ckpt = tmp_path / "lgb.joblib"
+    lgb_m.save(ckpt)
+    p2 = LightGBMEpistasisModel.load(ckpt).predict(df, dummy_bundle)
+    assert np.allclose(p1.delta_epi_pred, p2.delta_epi_pred)
+    assert np.allclose(p1.y_ab_pred, p2.y_ab_pred)
+
+
+@pytest.mark.parametrize("use_3d", [False, True])
+def test_pytorch_interaction_net_train_save_load(tmp_path: Path, use_3d: bool) -> None:
+    import torch
+    from src.features import FeatureBundle
+    from src.models import PyTorchEpistasisModel
+
+    rng = np.random.default_rng(42)
+    n = 32
+    rows = [
+        (70, 104, "S", "N", "A", "G", "1st", "2nd", 0.0, -0.8, -0.1, float(rng.normal(-0.5, 0.3)))
+        for _ in range(n)
+    ]
+    df = orient_and_standardize(
+        pd.DataFrame(
+            rows,
+            columns=[
+                "pos_a", "pos_b", "wt_a", "wt_b", "mut_a", "mut_b",
+                "shell_a", "shell_b", "y_wt", "y_a", "y_b", "y_ab",
+            ],
+        ),
+        dataset_name="synth_pt",
+    )
+    bundle = FeatureBundle(
+        delta_h_a=rng.normal(size=(n, 32)).astype(np.float32),
+        delta_h_b=rng.normal(size=(n, 32)).astype(np.float32),
+        geom=rng.normal(size=(n, 12)).astype(np.float32),
+        tabular=rng.normal(size=(n, 98)).astype(np.float32),
+        zero_shot_llr_a=rng.normal(size=(n,)).astype(np.float32),
+        zero_shot_llr_b=rng.normal(size=(n,)).astype(np.float32),
+        zero_shot_llr_sum=rng.normal(size=(n,)).astype(np.float32),
+    )
+
+    model = PyTorchEpistasisModel(
+        use_3d=use_3d,
+        embed_dim=32,
+        geom_dim=12,
+        proj_dim=16,
+        max_epochs=3,
+        patience=2,
+        batch_size=16,
+        seed=42,
+        device=torch.device("cpu"),
+    )
+    y = df["delta_epi"].to_numpy()
+    model.fit(
+        bundle.delta_h_a[:24], bundle.delta_h_b[:24], bundle.geom[:24], y[:24],
+        bundle.delta_h_a[24:], bundle.delta_h_b[24:], bundle.geom[24:], y[24:],
+    )
+    preds_before = model.predict(df, bundle)
+    assert np.isfinite(preds_before.delta_epi_pred).all()
+    assert np.isfinite(preds_before.y_ab_pred).all()
+
+    ckpt = tmp_path / f"pt_{use_3d}.pt"
+    model.save(ckpt)
+    loaded = PyTorchEpistasisModel.load(ckpt, device=torch.device("cpu"))
+    preds_after = loaded.predict(df, bundle)
+    assert np.allclose(preds_before.delta_epi_pred, preds_after.delta_epi_pred, atol=1e-5)
+    assert np.allclose(preds_before.y_ab_pred, preds_after.y_ab_pred, atol=1e-5)
+
+
+def test_streamlit_demo_headless_smoke() -> None:
+    if not (Path("results/checkpoints/gb1_pytorch_seq_plus_3d.pt")).exists():
+        pytest.skip("Saved checkpoints not present yet")
+
+    from streamlit.testing.v1 import AppTest
+
+    demo_path = Path(__file__).resolve().parents[1] / "app" / "demo.py"
+    at = AppTest.from_file(demo_path, default_timeout=30)
+    at.run()
+    assert not at.exception, f"Streamlit demo error on default dataset: {at.exception}"
+
+    # Exercise fragment-local viewer controls (focus selectbox, toggle, recenter button)
+    at.selectbox(key="focus_cand_select").select(1).run()
+    assert not at.exception, f"Error changing focus_cand_select: {at.exception}"
+    assert at.session_state["focused_cand_idx"] == 1
+
+    at.toggle(key="show_all_labels").set_value(False).run()
+    assert not at.exception, f"Error toggling show_all_labels: {at.exception}"
+
+    prev_recenter = at.session_state["recenter_seq"]
+    at.button(key="recenter_view_btn").click().run()
+    assert not at.exception, f"Error clicking recenter_view_btn: {at.exception}"
+    assert at.session_state["recenter_seq"] == prev_recenter + 1
+
+    for ds_key in ["ctxm14_ctx", "trpb", "gb1"]:
+        at.sidebar.selectbox[0].select(ds_key).run()
+        assert not at.exception, f"Streamlit demo error on {ds_key}: {at.exception}"
+
+    # Verify substrate-specific holo PDB ligands and dark background in py3Dmol HTML
+    import app.demo as demo
+
+    html_amp = demo.build_py3dmol_html("ctxm14_amp", 105, "Y", "W", 106, "N", "Y", 5.2)
+    assert "0x0e1117" in html_amp and "AIX" in html_amp and "Ampicillin (AIX)" in html_amp
+    html_ctx = demo.build_py3dmol_html("ctxm14_ctx", 105, "Y", "W", 106, "N", "Q", 5.2)
+    assert "0x0e1117" in html_ctx and "CE3" in html_ctx and "Cefotaxime (CE3)" in html_ctx
+
+
+def test_mol3d_viewer_payload_simultaneous_residues() -> None:
+    if not (Path("results/checkpoints/gb1_pytorch_seq_plus_3d.pt")).exists():
+        pytest.skip("Saved checkpoints not present yet")
+
+    import app.demo as demo
+    from app.mol3d_viewer import build_viewer_payload, load_pdb_structure_cache
+
+    meta_all = demo.load_protein_meta()
+
+    # 1. Stripped PDB cache removes HOH waters while keeping ligand & CB/CA coords
+    amp_pdb = demo.get_viewer_pdb_path("ctxm14_amp")
+    pdb_cache = load_pdb_structure_cache(str(amp_pdb), "A", ligand_resn="AIX")
+    assert " HOH " not in pdb_cache["pdb_text"]
+    assert "AIX" in pdb_cache["pdb_text"]
+    assert pdb_cache["ligand_centroid"] is not None
+    assert len(pdb_cache["cb_ca_coords"]) > 200
+
+    # 2. Simultaneous Top-K 2nd-shell payload on GB1 includes multiple distinct sites,
+    #    marks exactly one focused site, and keeps pdb_key stable across focus changes.
+    gb1_top = demo.cached_rank_second_shell_rescues("gb1", "pytorch_seq_plus_3d", pos_a=39, mut_a="A").head(10)
+    gb1_pdb = demo.get_viewer_pdb_path("gb1")
+    p0 = build_viewer_payload(
+        dataset_key="gb1",
+        top_df=gb1_top,
+        focused_idx=0,
+        pos_a=39,
+        wt_a="V",
+        mut_a="A",
+        meta=meta_all["gb1"],
+        pdb_path=gb1_pdb,
+        show_all_labels=True,
+        recenter_seq=0,
+    )
+    p1 = build_viewer_payload(
+        dataset_key="gb1",
+        top_df=gb1_top,
+        focused_idx=2,
+        pos_a=39,
+        wt_a="V",
+        mut_a="A",
+        meta=meta_all["gb1"],
+        pdb_path=gb1_pdb,
+        show_all_labels=False,
+        recenter_seq=1,
+    )
+    unique_pos_b = set(gb1_top["pos_b"].astype(int).tolist())
+    assert {s["pos_b"] for s in p0["second_shell_sites"]} == unique_pos_b
+    assert len(p0["second_shell_sites"]) > 1
+    assert sum(1 for s in p0["second_shell_sites"] if s["is_focused"]) == 1
+    assert sum(1 for s in p1["second_shell_sites"] if s["is_focused"]) == 1
+    assert p0["pdb_key"] == p1["pdb_key"]
+    assert p0["focused"]["label"] == str(gb1_top.iloc[0]["rescue_mut"])
+    assert p1["focused"]["label"] == str(gb1_top.iloc[2]["rescue_mut"])
+    assert p0["show_all_labels"] is True and p1["show_all_labels"] is False
+    assert p0["recenter_seq"] == 0 and p1["recenter_seq"] == 1
+
+
+
+
+
