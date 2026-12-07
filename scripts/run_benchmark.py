@@ -45,8 +45,8 @@ from src.splits import (
     zscore_by_dataset,
 )
 
-DATASET_NAMES = ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1"]
-HELD_OUT_PAIRS_DATASETS = ["ctxm14_amp", "ctxm14_ctx", "gb1"]
+DATASET_NAMES = ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1", "kras_raf1"]
+HELD_OUT_PAIRS_DATASETS = ["ctxm14_amp", "ctxm14_ctx", "gb1", "kras_raf1"]
 TOPK_CURVE_KS = tuple(range(1, 21))
 
 

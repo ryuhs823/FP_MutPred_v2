@@ -79,6 +79,7 @@ DATASET_LABELS = {
     "ctxm14_ctx": "CTX-M-14 (Ctx)",
     "trpb": "TrpB (Tm9D8*)",
     "gb1": "GB1 (IgG-Fc)",
+    "kras_raf1": "KRAS (RAF1)",
 }
 SPLIT_LABELS = {
     "random": "Random (80/10/10)",
@@ -154,10 +155,10 @@ def plot_fig1_model_comparison(bench: pd.DataFrame, figures_dir: Path) -> None:
     """Figure 1: Model comparison across all four splits (Spearman rho on delta_epi & y_ab)."""
     splits = ["random", "held_out_pairs", "held_out_rescue", "lopo"]
     datasets_by_split = {
-        "random": ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1"],
-        "held_out_pairs": ["ctxm14_amp", "ctxm14_ctx", "gb1"],
-        "held_out_rescue": ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1"],
-        "lopo": ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1"],
+        "random": ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1", "kras_raf1"],
+        "held_out_pairs": ["ctxm14_amp", "ctxm14_ctx", "gb1", "kras_raf1"],
+        "held_out_rescue": ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1", "kras_raf1"],
+        "lopo": ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1", "kras_raf1"],
     }
 
     fig, axes = plt.subplots(2, 4, figsize=(18.0, 7.8), sharey=False)
@@ -263,10 +264,12 @@ def plot_fig2_ablation_3d(ablation_df: pd.DataFrame, bench: pd.DataFrame, figure
         ("ctxm14_amp", "held_out_pairs", "CTX-M-14 Amp\n(Unseen Pairs)"),
         ("ctxm14_ctx", "held_out_pairs", "CTX-M-14 Ctx\n(Unseen Pairs)"),
         ("gb1", "held_out_pairs", "GB1\n(Unseen Pairs)"),
+        ("kras_raf1", "held_out_pairs", "KRAS–RAF1\n(Unseen Pairs)"),
         ("ctxm14_amp", "held_out_rescue", "CTX-M-14 Amp\n(Unseen Rescue)"),
         ("ctxm14_ctx", "held_out_rescue", "CTX-M-14 Ctx\n(Unseen Rescue)"),
         ("trpb", "held_out_rescue", "TrpB\n(Unseen Rescue)"),
         ("gb1", "held_out_rescue", "GB1\n(Unseen Rescue)"),
+        ("kras_raf1", "held_out_rescue", "KRAS–RAF1\n(Unseen Rescue)"),
     ]
     y_pos = np.arange(len(panel_a_specs))
     seq_vals, d3_vals, tick_labels = [], [], []
@@ -294,7 +297,7 @@ def plot_fig2_ablation_3d(ablation_df: pd.DataFrame, bench: pd.DataFrame, figure
     # Panel B: Zero-Shot Cross-Protein Transfer (LOPO) all pairs
     ax = axes[1]
     ab_lopo = ablation_df[(ablation_df["scope"] == "all_pairs") & (ablation_df["split"] == "lopo")]
-    lopo_ds = ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1"]
+    lopo_ds = ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1", "kras_raf1"]
     x = np.arange(len(lopo_ds))
     w = 0.34
     s_lopo = [float(ab_lopo[ab_lopo["dataset"] == d]["seq_only_rho_epi"].iloc[0]) for d in lopo_ds]
@@ -319,10 +322,12 @@ def plot_fig2_ablation_3d(ablation_df: pd.DataFrame, bench: pd.DataFrame, figure
         ("ctxm14_amp", "held_out_pairs", "CTX-M-14 Amp\n(Unseen Pairs)"),
         ("ctxm14_ctx", "held_out_pairs", "CTX-M-14 Ctx\n(Unseen Pairs)"),
         ("gb1", "held_out_pairs", "GB1\n(Unseen Pairs)"),
+        ("kras_raf1", "held_out_pairs", "KRAS–RAF1\n(Unseen Pairs)"),
         ("ctxm14_amp", "lopo", "CTX-M-14 Amp\n(LOPO)"),
         ("ctxm14_ctx", "lopo", "CTX-M-14 Ctx\n(LOPO)"),
         ("trpb", "lopo", "TrpB\n(LOPO)"),
         ("gb1", "lopo", "GB1\n(LOPO)"),
+        ("kras_raf1", "lopo", "KRAS–RAF1\n(LOPO)"),
     ]
     y_r = np.arange(len(rmse_specs))
     delta_rmses = []
@@ -362,7 +367,7 @@ def plot_fig3_topk_curves(topk_csv: Path, figures_dir: Path) -> None:
     tk = pd.read_csv(topk_csv)
     tk_hr = tk[tk["split"] == "held_out_rescue"]
 
-    datasets = ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1"]
+    datasets = ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1", "kras_raf1"]
     line_styles = {
         "additive": (":", "s", 1.8),
         "zero_shot_esm2": ("--", "^", 1.8),
@@ -371,7 +376,7 @@ def plot_fig3_topk_curves(topk_csv: Path, figures_dir: Path) -> None:
         "pytorch_seq_plus_3d": ("-", "o", 2.6),
     }
 
-    fig, axes = plt.subplots(1, 4, figsize=(16.2, 4.3), sharey=True)
+    fig, axes = plt.subplots(1, 5, figsize=(19.5, 4.3), sharey=True)
     for idx, ds in enumerate(datasets):
         ax = axes[idx]
         sub = tk_hr[tk_hr["dataset"] == ds]

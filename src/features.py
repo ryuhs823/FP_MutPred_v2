@@ -25,6 +25,7 @@ from src.data_utils import (
     RANDOM_SEED,
     annotate_ctxm14_shells,
     annotate_gb1_shells,
+    annotate_kras_shells,
     annotate_trpb_shells,
     get_protein_metadata,
 )
@@ -194,6 +195,8 @@ def extract_and_cache_geometry_for_protein(
         shells, site_dists = annotate_trpb_shells(pdb_path)
     elif protein == "gb1":
         shells, site_dists = annotate_gb1_shells(pdb_path)
+    elif protein == "kras":
+        shells, site_dists = annotate_kras_shells(pdb_path)
     else:
         raise ValueError(f"Unknown protein: {protein}")
 

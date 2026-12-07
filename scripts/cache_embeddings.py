@@ -35,6 +35,7 @@ PROTEIN_TO_DATASETS = {
     "ctxm14": ["ctxm14_amp", "ctxm14_ctx"],
     "trpb": ["trpb"],
     "gb1": ["gb1"],
+    "kras": ["kras_raf1"],
 }
 
 
@@ -58,7 +59,7 @@ def main() -> None:
 
     dfs = {
         name: pd.read_csv(args.processed_dir / f"{name}.csv")
-        for name in ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1"]
+        for name in ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1", "kras_raf1"]
     }
 
     # Load ESM-2 once if any protein cache is missing or --force is set
@@ -126,7 +127,7 @@ def main() -> None:
     print("-" * 92)
     print("Dataset-level aligned FeatureBundle verification (zero NaNs/infs):")
     store = FeatureStore(args.cache_dir)
-    for name in ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1"]:
+    for name in ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1", "kras_raf1"]:
         t_b = time.perf_counter()
         bundle = store.build_features(dfs[name])
         b_sec = time.perf_counter() - t_b

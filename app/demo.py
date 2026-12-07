@@ -71,6 +71,7 @@ DATASET_DISPLAY: Dict[str, str] = {
     "ctxm14_ctx": "CTX-M-14 β-Lactamase (Cefotaxime)",
     "trpb": "TrpB Active Site (Tm9D8*)",
     "gb1": "GB1 Binding Interface (IgG-Fc)",
+    "kras_raf1": "KRAS–RAF1 Binding Interface (6VJJ)",
 }
 
 MODEL_DISPLAY: Dict[str, str] = {
@@ -83,6 +84,7 @@ DEFAULT_MUTATION_PREFERENCE: Dict[str, Tuple[int, str]] = {
     "ctxm14_ctx": (105, "W"),
     "trpb": (228, "G"),        # S228G: rich 2nd-shell (F184) compensatory rescue spectrum
     "gb1": (39, "A"),          # Interface core 1st-shell mutant
+    "kras_raf1": (37, "G"),    # E37G: dramatic 2nd-shell L56E / L53I compensatory rescues
 }
 
 CTXM14_LIGAND_VIEWER_CFG: Dict[str, Dict[str, object]] = {
@@ -457,7 +459,7 @@ def build_py3dmol_html(
             {"chain": chain_id, "resn": "PLP"},
             {"stick": {"color": "#FFB300", "radius": 0.24}, "sphere": {"color": "#FFB300", "scale": 0.30}},
         )
-    elif protein == "gb1":
+    elif protein in {"gb1", "kras"}:
         partner_chain = meta["partner_chain_id"]
         view.setStyle(
             {"chain": partner_chain, "hetflag": False},
@@ -939,6 +941,7 @@ def render_candidates_and_viewer(
             "ctxm14_ctx": "**Magenta** = Cefotaxime (`CE3`); amber sticks = catalytic quartet.",
             "trpb": "**Amber** = PLP cofactor.",
             "gb1": "**Blue** ribbon = IgG-Fc partner chain (Chain A).",
+            "kras_raf1": "**Blue** ribbon = bound RAF1 RBD (Chain B); **amber** = bound GTP analog (`GNP`).",
         }[dataset_key]
         st.caption(
             f"PDB `{pdb_name}` ({n_first_sites} 1st-shell & {n_unique_sites} 2nd-shell sites) | "

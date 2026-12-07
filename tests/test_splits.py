@@ -165,7 +165,7 @@ def test_lopo_zero_protein_leakage_and_zscore() -> None:
             assert abs(float(sub["delta_epi_z"].std(ddof=0)) - 1.0) < 1e-6
 
 
-@pytest.mark.parametrize("name", ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1"])
+@pytest.mark.parametrize("name", ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1", "kras_raf1"])
 def test_real_processed_splits_zero_leakage(name: str) -> None:
     csv_path = PROCESSED_DIR / f"{name}.csv"
     if not csv_path.exists():
@@ -179,8 +179,8 @@ def test_real_processed_splits_zero_leakage(name: str) -> None:
     verify_disjoint_indices(s_rand, n_rows=len(df), require_complete=True)
     assert df.iloc[s_rand.test_idx]["is_rescue"].sum() > 0
 
-    # 2. held_out_pairs (CTX-M-14 & GB1; also works on TrpB's 6 pairs)
-    if name in ("ctxm14_amp", "ctxm14_ctx", "gb1"):
+    # 2. held_out_pairs (CTX-M-14, GB1, KRAS-RAF1)
+    if name in ("ctxm14_amp", "ctxm14_ctx", "gb1", "kras_raf1"):
         s_pairs = held_out_pairs_split(df, seed=42)
         verify_held_out_pairs_no_leakage(df, s_pairs)
         assert (df.iloc[s_pairs.test_idx]["shell_pair"] == "1st-2nd").any()
@@ -195,7 +195,7 @@ def test_real_processed_splits_zero_leakage(name: str) -> None:
 
 
 def test_real_lopo_zero_leakage() -> None:
-    names = ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1"]
+    names = ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1", "kras_raf1"]
     if not all((PROCESSED_DIR / f"{n}.csv").exists() for n in names):
         pytest.skip("Processed CSVs not all generated yet")
 

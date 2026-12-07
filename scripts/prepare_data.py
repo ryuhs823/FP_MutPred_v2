@@ -74,7 +74,7 @@ def main() -> None:
         seed=args.seed,
     )
 
-    for name in ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1"]:
+    for name in ["ctxm14_amp", "ctxm14_ctx", "trpb", "gb1", "kras_raf1"]:
         print_dataset_report(outputs[name])
 
 

@@ -366,8 +366,8 @@ def test_streamlit_demo_headless_smoke() -> None:
     assert not at.exception, f"Error clicking recenter_view_btn: {at.exception}"
     assert at.session_state["recenter_seq"] == prev_recenter + 1
 
-    # Switch datasets including substrate->non-substrate fallback
-    for ds_key in ["ctxm14_ctx", "trpb", "gb1"]:
+    # Switch datasets including substrate->non-substrate fallback and new kras_raf1 dataset
+    for ds_key in ["ctxm14_ctx", "trpb", "gb1", "kras_raf1"]:
         at.sidebar.selectbox[0].select(ds_key).run()
         assert not at.exception, f"Streamlit demo error on {ds_key}: {at.exception}"
 

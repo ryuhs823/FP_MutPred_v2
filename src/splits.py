@@ -27,6 +27,7 @@ DATASET_TO_PROTEIN: Dict[str, str] = {
     "ctxm14_ctx": "ctxm14",
     "trpb": "trpb",
     "gb1": "gb1",
+    "kras_raf1": "kras",
 }
 
 

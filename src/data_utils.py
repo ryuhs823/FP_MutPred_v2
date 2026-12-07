@@ -56,6 +56,10 @@ SHELL_ORDER: Dict[str, int] = {"1st": 0, "2nd": 1, "distal": 2}
 LOG_PSEUDOCOUNT: float = 1e-3
 TAU_DEL: float = -0.30
 TAU_RESCUE: float = -0.15
+# Scale-aware partial rescue cutoff for KRAS-RAF1 DiMSum bindingPCA (WT=0.0, stop codons=-1.0):
+# requires recovery into the functional upper half (y_ab > -0.50) with >= +0.10 gain over y_a & delta_epi > 0.
+KRAS_TAU_RESCUE: float = -0.50
+KRAS_MIN_GAIN: float = 0.10
 GB1_MAX_ROWS: int = 50_000
 
 # Canonical catalytic / active-site metadata
@@ -69,6 +73,12 @@ GB1_KNOWN_CONSTRUCT_DIFFS: Dict[int, Tuple[str, str]] = {
     5: ("I", "V"),
     6: ("L", "I"),
 }
+# Human KRAS (residues 1..167 resolved in 6VJJ Chain A; 100% exact match to MaveDB urn:mavedb:00000115-a)
+KRAS_WT_SEQ_167: str = (
+    "MTEYKLVVVGAGGVGKSALTIQLIQNHFVDEYDPTIEDSYRKQVVIDGETCLLDILDTAG"
+    "QEEYSAMRDQYMRTGEGFLCVFAINNTKSFEDIHHYREQIKRVKDSEDVPMVLVGNKCDL"
+    "PSRTVDTKQAQDLARSYGIPFIETSAKTRQGVDDAFYTLVREIRKHK"
+)
 
 # Reproducible raw data & RCSB PDB download URLs
 RAW_DATA_URLS: Dict[str, str] = {
@@ -87,11 +97,21 @@ RAW_DATA_URLS: Dict[str, str] = {
     "gb1_mavedb_scores.csv": (
         "https://api.mavedb.org/api/v1/score-sets/urn:mavedb:00000105-a-1/scores"
     ),
+    "kras_raf1_block1.csv": (
+        "https://api.mavedb.org/api/v1/score-sets/urn:mavedb:00000115-a-22/scores"
+    ),
+    "kras_raf1_block2.csv": (
+        "https://api.mavedb.org/api/v1/score-sets/urn:mavedb:00000115-a-25/scores"
+    ),
+    "kras_raf1_block3.csv": (
+        "https://api.mavedb.org/api/v1/score-sets/urn:mavedb:00000115-a-24/scores"
+    ),
     "1YLT.pdb": "https://files.rcsb.org/download/1YLT.pdb",
     "4PM5.pdb": "https://files.rcsb.org/download/4PM5.pdb",
     "7K2Y.pdb": "https://files.rcsb.org/download/7K2Y.pdb",
     "8VHH.pdb": "https://files.rcsb.org/download/8VHH.pdb",
     "1FCC.pdb": "https://files.rcsb.org/download/1FCC.pdb",
+    "6VJJ.pdb": "https://files.rcsb.org/download/6VJJ.pdb",
 }
 
 
@@ -168,9 +188,12 @@ def compute_rescue_label(
     delta_epi: pd.Series,
     tau_del: float = TAU_DEL,
     tau_rescue: float = TAU_RESCUE,
+    min_gain: float = 0.0,
 ) -> pd.Series:
     """Label compensatory rescues of deleterious 1st-shell mutations."""
     mask = (shell_a == "1st") & (y_a < tau_del) & (y_ab > tau_rescue) & (delta_epi > 0.0)
+    if min_gain > 0.0:
+        mask = mask & (y_ab > (y_a + min_gain))
     return mask.astype(int)
 
 
@@ -179,6 +202,7 @@ def orient_and_standardize(
     dataset_name: str,
     tau_del: float = TAU_DEL,
     tau_rescue: float = TAU_RESCUE,
+    min_gain: float = 0.0,
 ) -> pd.DataFrame:
     """Orient (a, b) pairs so 1st-shell is always pos_a (else pos_a < pos_b) and compute labels."""
     out = df.copy()
@@ -216,6 +240,7 @@ def orient_and_standardize(
         out["delta_epi"],
         tau_del=tau_del,
         tau_rescue=tau_rescue,
+        min_gain=min_gain,
     )
     return (
         out[PROCESSED_COLUMNS]
@@ -331,6 +356,47 @@ def annotate_gb1_shells(
         d = min_heavy_atom_distance(gb1_res_map[mave_pos + 1], target_coords)
         distances[mave_pos] = d
         shells[mave_pos] = assign_shell(d)
+    return shells, distances
+
+
+def annotate_kras_shells(
+    pdb_path: Path,
+    positions_to_wt: Optional[Mapping[int, str]] = None,
+) -> Tuple[Dict[int, str], Dict[int, float]]:
+    """Compute KRAS residue distances to the bound RAF1 RBD partner chain in 6VJJ.
+
+    Verifies exact 1-to-1 residue numbering (1..167) between MaveDB KRAS WT sequence
+    and 6VJJ Chain A, computing minimum heavy-atom distance to RAF1 RBD Chain B.
+    """
+    parser = PDBParser(QUIET=True)
+    model = parser.get_structure("6VJJ", str(pdb_path))[0]
+    kras_chain = model["A"]
+    raf1_chain = model["B"]
+
+    raf1_atoms = [a for r in raf1_chain if r.id[0] == " " for a in r.get_atoms()]
+    target_coords = _heavy_atom_coords(raf1_atoms)
+    kras_res_map = {r.id[1]: r for r in kras_chain if r.id[0] == " " and r.id[1] >= 1}
+
+    check_map = (
+        positions_to_wt
+        if positions_to_wt is not None
+        else {i: aa for i, aa in enumerate(KRAS_WT_SEQ_167, start=1)}
+    )
+    for pos, expected_aa in check_map.items():
+        if pos not in kras_res_map:
+            continue
+        pdb_aa = seq1(kras_res_map[pos].resname)
+        if pdb_aa != expected_aa:
+            raise ValueError(
+                f"KRAS sequence mismatch at pos {pos}: DMS={expected_aa}, 6VJJ={pdb_aa}"
+            )
+
+    distances: Dict[int, float] = {}
+    shells: Dict[int, str] = {}
+    for pos, res in sorted(kras_res_map.items()):
+        d = min_heavy_atom_distance(res, target_coords)
+        distances[pos] = d
+        shells[pos] = assign_shell(d)
     return shells, distances
 
 
@@ -587,6 +653,113 @@ def build_gb1_dataset(
     return df
 
 
+def build_kras_raf1_dataset(
+    block_paths: Iterable[Path],
+    pdb_path: Path,
+    tau_del: float = TAU_DEL,
+    tau_rescue: float = KRAS_TAU_RESCUE,
+    min_gain: float = KRAS_MIN_GAIN,
+) -> pd.DataFrame:
+    """Parse Weng et al. (Nature 2024) KRAS-RAF1 RBD bindingPCA blocks 1-3 from MaveDB.
+
+    MaveDB scores (urn:mavedb:00000115-a-22, -25, -24) are DiMSum log-ratio binding
+    fitness values normalized per block with WT = 0.0 and stop codons ~= -1.0.
+    Single-mutant lookups are performed strictly within the same block to avoid
+    cross-block batch shifts, and boundary overlaps are deduplicated by lowest SE.
+    Variants with residues beyond 6VJJ (pos > 167, disordered C-terminal tail) are
+    excluded because they lack 3D structural coordinates.
+    """
+    shells, _ = annotate_kras_shells(pdb_path)
+    pos_to_wt_seen: Dict[int, str] = {}
+    rows = []
+
+    for block_path in block_paths:
+        raw = pd.read_csv(block_path, usecols=["hgvs_pro", "score", "SE"])
+        raw = raw.dropna(subset=["hgvs_pro", "score"])
+        raw["SE"] = raw["SE"].fillna(np.inf).astype(float)
+
+        singles: Dict[Tuple[int, str], float] = {}
+        doubles = []
+        for hgvs, score, se in zip(
+            raw["hgvs_pro"].astype(str),
+            raw["score"].astype(float),
+            raw["SE"].astype(float),
+        ):
+            if "Ter" in hgvs or "*" in hgvs:
+                continue
+            m = _GB1_SINGLE_RE.match(hgvs)
+            if m:
+                wt_aa, pos, mut_aa = seq1(m.group(1)), int(m.group(2)), seq1(m.group(3))
+                if mut_aa == wt_aa:
+                    continue
+                pos_to_wt_seen[pos] = wt_aa
+                singles[(pos, mut_aa)] = score
+                continue
+
+            m = _GB1_DOUBLE_RE.match(hgvs)
+            if m:
+                w1, p1, m1 = seq1(m.group(1)), int(m.group(2)), seq1(m.group(3))
+                w2, p2, m2 = seq1(m.group(4)), int(m.group(5)), seq1(m.group(6))
+                if m1 == w1 or m2 == w2:
+                    continue
+                pos_to_wt_seen[p1] = w1
+                pos_to_wt_seen[p2] = w2
+                doubles.append((p1, p2, w1, w2, m1, m2, score, se))
+                continue
+
+            m = _GB1_DELINS_RE.match(hgvs)
+            if m:
+                w1, p1 = seq1(m.group(1)), int(m.group(2))
+                w2, p2 = seq1(m.group(3)), int(m.group(4))
+                m1, m2 = seq1(m.group(5)), seq1(m.group(6))
+                if m1 == w1 or m2 == w2:
+                    continue
+                pos_to_wt_seen[p1] = w1
+                pos_to_wt_seen[p2] = w2
+                doubles.append((p1, p2, w1, w2, m1, m2, score, se))
+
+        for p1, p2, w1, w2, m1, m2, y_ab, se_ab in doubles:
+            if p1 not in shells or p2 not in shells:
+                continue
+            if (p1, m1) not in singles or (p2, m2) not in singles:
+                continue
+            y_a = singles[(p1, m1)]
+            y_b = singles[(p2, m2)]
+            rows.append((p1, p2, w1, w2, m1, m2, shells[p1], shells[p2], 0.0, y_a, y_b, y_ab, se_ab))
+
+    # Re-verify every observed DMS WT amino acid within 1..167 against 6VJJ Chain A
+    annotate_kras_shells(pdb_path, positions_to_wt={p: w for p, w in pos_to_wt_seen.items() if p in shells})
+
+    raw_df = pd.DataFrame(
+        rows,
+        columns=[
+            "pos_a",
+            "pos_b",
+            "wt_a",
+            "wt_b",
+            "mut_a",
+            "mut_b",
+            "shell_a",
+            "shell_b",
+            "y_wt",
+            "y_a",
+            "y_b",
+            "y_ab",
+            "se_ab",
+        ],
+    ).sort_values("se_ab", ascending=True, kind="mergesort")
+
+    df = orient_and_standardize(
+        raw_df.drop(columns=["se_ab"]),
+        dataset_name="kras_raf1",
+        tau_del=tau_del,
+        tau_rescue=tau_rescue,
+        min_gain=min_gain,
+    )
+    df = df.drop_duplicates(subset=["pos_a", "pos_b", "mut_a", "mut_b"], keep="first").reset_index(drop=True)
+    return df
+
+
 def get_protein_metadata(raw_dir: Path) -> Dict[str, dict]:
     """Return verified WT sequences, PDB mappings, and reference target coords for all proteins.
 
@@ -613,7 +786,25 @@ def get_protein_metadata(raw_dir: Path) -> Dict[str, dict]:
     dms_to_seq_gb1 = {pos: pos - 1 for pos in range(1, len(GB1_WT_SEQ) + 1)}
     dms_to_pdb_gb1 = {pos: pos + 1 for pos in range(1, len(GB1_WT_SEQ) + 1)}
 
-    return {
+    # 4. KRAS (6VJJ Chain A pos 1..167, RAF1 RBD partner Chain B)
+    kras_meta: Optional[dict] = None
+    kras_pdb = raw_dir / "6VJJ.pdb"
+    if kras_pdb.exists():
+        chain_kras = parser.get_structure("6VJJ", str(kras_pdb))[0]["A"]
+        res_kras = [r for r in chain_kras if r.id[0] == " " and r.id[1] >= 1]
+        seq_kras = "".join(seq1(r.resname) for r in res_kras)
+        dms_to_seq_kras = {r.id[1]: idx for idx, r in enumerate(res_kras)}
+        dms_to_pdb_kras = {r.id[1]: r.id[1] for r in res_kras}
+        kras_meta = {
+            "wt_seq": seq_kras,
+            "pdb_path": kras_pdb,
+            "chain_id": "A",
+            "partner_chain_id": "B",
+            "dms_to_seq_idx": dms_to_seq_kras,
+            "dms_to_pdb_resnum": dms_to_pdb_kras,
+        }
+
+    meta = {
         "ctxm14": {
             "wt_seq": seq_ctxm,
             "pdb_path": raw_dir / "1YLT.pdb",
@@ -637,6 +828,9 @@ def get_protein_metadata(raw_dir: Path) -> Dict[str, dict]:
             "dms_to_pdb_resnum": dms_to_pdb_gb1,
         },
     }
+    if kras_meta is not None:
+        meta["kras"] = kras_meta
+    return meta
 
 
 def prepare_all_datasets(
@@ -688,6 +882,17 @@ def prepare_all_datasets(
                 raw_dir / "1FCC.pdb",
                 max_rows=gb1_max_rows,
                 seed=seed,
+            ),
+        ),
+        (
+            "kras_raf1",
+            lambda: build_kras_raf1_dataset(
+                [
+                    raw_dir / "kras_raf1_block1.csv",
+                    raw_dir / "kras_raf1_block2.csv",
+                    raw_dir / "kras_raf1_block3.csv",
+                ],
+                raw_dir / "6VJJ.pdb",
             ),
         ),
     ]

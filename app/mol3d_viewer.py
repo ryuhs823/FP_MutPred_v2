@@ -261,10 +261,14 @@ def build_viewer_payload(
     """Build JSON payload describing the 1st-shell site, all alterable 2nd-shell sites, and rich hover mutations."""
     protein = DATASET_TO_PROTEIN[dataset_key]
     chain_id = str(meta["chain_id"])
-    partner_chain_id = str(meta["partner_chain_id"]) if protein == "gb1" else None
+    partner_chain_id = str(meta["partner_chain_id"]) if protein in {"gb1", "kras"} else None
     dms_to_pdb: Dict[int, int] = meta["dms_to_pdb_resnum"]
 
-    lig_resn = str(ligand_cfg["ligand_resn"]) if ligand_cfg else ("PLP" if protein == "trpb" else None)
+    lig_resn = (
+        str(ligand_cfg["ligand_resn"])
+        if ligand_cfg
+        else ("PLP" if protein == "trpb" else ("GNP" if protein == "kras" else None))
+    )
     pdb_cache = load_pdb_structure_cache(
         pdb_path_str=str(pdb_path),
         chain_id=chain_id,
@@ -463,6 +467,14 @@ def build_viewer_payload(
         ligand_payload = {
             "resn": "PLP",
             "label": "PLP Cofactor",
+            "color": "#FFB300",
+            "label_fg": "#0e1117",
+            "centroid": pdb_cache["ligand_centroid"],
+        }
+    elif protein == "kras":
+        ligand_payload = {
+            "resn": "GNP",
+            "label": "GTP analog (GNP)",
             "color": "#FFB300",
             "label_fg": "#0e1117",
             "centroid": pdb_cache["ligand_centroid"],
@@ -1105,6 +1117,32 @@ function applyScene(state, data) {
       { chain: data.partner_chain_id, hetflag: false },
       { cartoon: { color: "#64B5F6", opacity: 0.55 } }
     );
+  } else if (data.protein === "kras") {
+    if (data.partner_chain_id) {
+      viewer.setStyle(
+        { chain: data.partner_chain_id, hetflag: false },
+        { cartoon: { color: "#64B5F6", opacity: 0.55 } }
+      );
+    }
+    if (data.ligand) {
+      viewer.setStyle(
+        { chain: data.chain_id, resn: data.ligand.resn },
+        {
+          stick: { color: data.ligand.color, radius: 0.22 },
+          sphere: { color: data.ligand.color, scale: 0.28 },
+        }
+      );
+      if (data.ligand.centroid) {
+        const [lx, ly, lz] = data.ligand.centroid;
+        viewer.addLabel(data.ligand.label, {
+          position: { x: lx, y: ly, z: lz },
+          backgroundColor: data.ligand.color,
+          fontColor: data.ligand.label_fg,
+          fontSize: 11,
+          backgroundOpacity: 0.88,
+        });
+      }
+    }
   }
 
   const [ax, ay, az] = data.first_shell.xyz;
