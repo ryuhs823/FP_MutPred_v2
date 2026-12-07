@@ -519,6 +519,115 @@ def test_mol3d_viewer_payload_simultaneous_residues() -> None:
     assert len(build_topk_curve_option(tables["topk"], dataset_key="gb1", split_key="held_out_rescue")["series"]) == 5
 
 
+def test_floor_span_zero_leakage_and_monotonic_global_epistasis(tmp_path: Path) -> None:
+    import torch
+
+    from src.features import (
+        FeatureBundle,
+        compute_single_mutant_context,
+        compute_single_mutant_floor_span,
+    )
+    from src.models import (
+        LightGBMEpistasisModel,
+        PyTorchEpistasisModel,
+        SaturatingMonotonicGlobalEpistasis,
+    )
+
+    # 1. Floor span must depend ONLY on single-mutant scores (y_a, y_b, y_wt), never y_ab / delta_epi
+    rows = [
+        (1, 2, "A", "C", "D", "E", "1st", "2nd", 0.0, -2.5, -0.4, -2.0),
+        (1, 3, "A", "G", "F", "H", "1st", "2nd", 0.0, -1.2, -0.8, -1.5),
+        (2, 3, "C", "G", "K", "L", "2nd", "2nd", 0.0, -0.2, 0.1, -0.1),
+    ]
+    df = orient_and_standardize(
+        pd.DataFrame(
+            rows,
+            columns=[
+                "pos_a", "pos_b", "wt_a", "wt_b", "mut_a", "mut_b",
+                "shell_a", "shell_b", "y_wt", "y_a", "y_b", "y_ab",
+            ],
+        ),
+        dataset_name="synth_lopo",
+    )
+    df_scrambled = df.copy()
+    df_scrambled["y_ab"] = [999.0, -999.0, 42.0]
+    df_scrambled["delta_epi"] = [-500.0, 500.0, 123.0]
+    span_orig = compute_single_mutant_floor_span(df)
+    span_scram = compute_single_mutant_floor_span(df_scrambled)
+    assert np.isclose(span_orig, span_scram, atol=0.0) and span_orig > 1.0
+
+    # 2. SaturatingMonotonicGlobalEpistasis must guarantee y_global is strictly non-decreasing in y_a & y_b
+    block = SaturatingMonotonicGlobalEpistasis(in_dim=5, n_basis=16).eval()
+    grid_a = np.linspace(-2.0, 0.5, 25, dtype=np.float32)
+    yb_fixed = np.full_like(grid_a, -0.5)
+    s_in = torch.from_numpy(
+        np.column_stack([grid_a, yb_fixed, grid_a + yb_fixed, np.minimum(grid_a, yb_fixed), np.maximum(grid_a, yb_fixed)])
+    )
+    with torch.inference_mode():
+        y_global = (s_in[:, 2] + block(s_in)).numpy()
+    assert np.all(np.diff(y_global) >= -1e-6), f"Non-monotonic y_global: {np.diff(y_global).min()}"
+
+    # 3. Save/load round-trip for PyTorchEpistasisModel(use_global_epi=True) & monotonic LightGBM
+    rng = np.random.default_rng(42)
+    n = len(df)
+    bundle = FeatureBundle(
+        delta_h_a=rng.normal(size=(n, 16)).astype(np.float32),
+        delta_h_b=rng.normal(size=(n, 16)).astype(np.float32),
+        geom=rng.normal(size=(n, 12)).astype(np.float32),
+        tabular=rng.normal(size=(n, 98)).astype(np.float32),
+        zero_shot_llr_a=np.zeros(n, dtype=np.float32),
+        zero_shot_llr_b=np.zeros(n, dtype=np.float32),
+        zero_shot_llr_sum=np.zeros(n, dtype=np.float32),
+    )
+    s_ctx = compute_single_mutant_context(df, default_span=span_orig)
+    y_depi_norm = df["delta_epi"].to_numpy(dtype=np.float64) / span_orig
+    y_ab_norm = (df["y_ab"].to_numpy(dtype=np.float64) - df["y_wt"].to_numpy(dtype=np.float64)) / span_orig
+
+    pt = PyTorchEpistasisModel(
+        use_3d=True,
+        use_global_epi=True,
+        embed_dim=16,
+        proj_dim=8,
+        bilinear_dim=4,
+        max_epochs=3,
+        patience=2,
+        seed=42,
+        device=torch.device("cpu"),
+    )
+    pt.fit(
+        bundle.delta_h_a,
+        bundle.delta_h_b,
+        bundle.geom,
+        y_depi_norm,
+        bundle.delta_h_a,
+        bundle.delta_h_b,
+        bundle.geom,
+        y_depi_norm,
+        single_ctx_tr=s_ctx,
+        single_ctx_va=s_ctx,
+        phys_tr=bundle.phys,
+        phys_va=bundle.phys,
+        target_span=span_orig,
+    )
+    p1 = pt.predict(df, bundle)
+    ckpt = pt.save(tmp_path / "lopo_pt.pt")
+    p2 = PyTorchEpistasisModel.load(ckpt, device=torch.device("cpu")).predict(df, bundle)
+    assert np.allclose(p1.y_ab_pred, p2.y_ab_pred, atol=1e-5)
+
+    lgb_m = LightGBMEpistasisModel(seed=42, n_estimators=10, min_child_samples=1)
+    lgb_m.fit(
+        bundle.tabular,
+        y_ab_norm,
+        single_ctx_train=s_ctx,
+        target_span=span_orig,
+    )
+    l1 = lgb_m.predict(df, bundle)
+    lckpt = lgb_m.save(tmp_path / "lopo_lgb.joblib")
+    l2 = LightGBMEpistasisModel.load(lckpt).predict(df, bundle)
+    assert np.allclose(l1.y_ab_pred, l2.y_ab_pred, atol=1e-5)
+
+
+
 
 
 

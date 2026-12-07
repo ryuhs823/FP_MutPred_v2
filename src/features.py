@@ -66,6 +66,21 @@ PHYSICOCHEM_FEATURE_NAMES: List[str] = [
     "delta_hydro_b",
 ]
 
+PHYS_INTERACTION_FEATURE_NAMES: List[str] = [
+    *PHYSICOCHEM_FEATURE_NAMES,
+    "delta_vol_prod",
+    "delta_charge_prod",
+    "delta_hydro_prod",
+]
+
+SINGLE_CONTEXT_FEATURE_NAMES: List[str] = [
+    "y_a_norm",
+    "y_b_norm",
+    "y_add_norm",
+    "y_min_norm",
+    "y_max_norm",
+]
+
 ONEHOT_AA_FEATURE_NAMES: List[str] = (
     [f"wt_a_{aa}" for aa in AA_ALPHABET]
     + [f"mut_a_{aa}" for aa in AA_ALPHABET]
@@ -462,6 +477,24 @@ class FeatureBundle:
     zero_shot_llr_a: np.ndarray  # (N,) float32
     zero_shot_llr_b: np.ndarray  # (N,) float32
     zero_shot_llr_sum: np.ndarray  # (N,) float32
+    phys: Optional[np.ndarray] = None  # (N, 9) float32 fold-invariant biophysical deltas + products
+
+    def __post_init__(self) -> None:
+        if self.phys is None:
+            # Backward-compatible derivation from tabular[:, 80:86] when constructed in tests
+            if self.tabular.shape[1] >= 86:
+                raw_phys = self.tabular[:, 80:86].astype(np.float32)
+                dva = raw_phys[:, 0] / 100.0
+                dca = raw_phys[:, 1]
+                dha = raw_phys[:, 2] / 5.0
+                dvb = raw_phys[:, 3] / 100.0
+                dcb = raw_phys[:, 4]
+                dhb = raw_phys[:, 5] / 5.0
+                self.phys = np.column_stack(
+                    [dva, dca, dha, dvb, dcb, dhb, dva * dvb, dca * dcb, dha * dhb]
+                ).astype(np.float32)
+            else:
+                self.phys = np.zeros((len(self.delta_h_a), 9), dtype=np.float32)
 
     def verify_finite(self) -> None:
         for name, arr in [
@@ -469,12 +502,67 @@ class FeatureBundle:
             ("delta_h_b", self.delta_h_b),
             ("geom", self.geom),
             ("tabular", self.tabular),
+            ("phys", self.phys),
             ("zero_shot_llr_a", self.zero_shot_llr_a),
             ("zero_shot_llr_b", self.zero_shot_llr_b),
             ("zero_shot_llr_sum", self.zero_shot_llr_sum),
         ]:
-            if not np.isfinite(arr).all():
+            if arr is None or not np.isfinite(arr).all():
                 raise ValueError(f"Non-finite values detected in FeatureBundle.{name}")
+
+
+def compute_single_mutant_floor_span(df: pd.DataFrame, quantile: float = 0.02) -> float:
+    """Compute zero-leakage assay dynamic range from WT (0) down to the single-mutant floor.
+
+    Uses strictly unique single-mutant scores (``y_a``, ``y_b``, ``y_wt``) and NEVER
+    reads ``y_ab`` or ``delta_epi``. Normalizing fitness by this span maps WT -> 0.0
+    and dead/floor single mutants -> -1.0 consistently across heterogeneous assays.
+    """
+    singles: Dict[Tuple[int, str], float] = {}
+    y_wt = df["y_wt"].to_numpy(dtype=np.float64)
+    for pos_col, mut_col, y_col in [("pos_a", "mut_a", "y_a"), ("pos_b", "mut_b", "y_b")]:
+        for p, m, y, w in zip(
+            df[pos_col].astype(int),
+            df[mut_col].astype(str),
+            df[y_col].to_numpy(dtype=np.float64),
+            y_wt,
+        ):
+            singles[(int(p), str(m))] = float(y - w)
+    vals = np.fromiter(singles.values(), dtype=np.float64)
+    if len(vals) == 0:
+        return 1.0
+    span = abs(float(np.quantile(vals, quantile)))
+    if span < 1e-3:
+        span = float(np.std(vals))
+    return span if span > 1e-3 else 1.0
+
+
+def compute_single_mutant_context(
+    df: pd.DataFrame,
+    span_by_dataset: Optional[Mapping[str, float]] = None,
+    default_span: float = 1.0,
+) -> np.ndarray:
+    """Build 5-dim monotonically non-decreasing floor-normalized single-mutant features.
+
+    Columns: ``[y_a_norm, y_b_norm, y_a_norm + y_b_norm, min(y_a, y_b), max(y_a, y_b)]``.
+    """
+    if span_by_dataset is not None and "dataset" in df.columns:
+        spans = (
+            df["dataset"]
+            .astype(str)
+            .map(lambda d: float(span_by_dataset.get(d, default_span)))
+            .to_numpy(dtype=np.float64)
+        )
+    else:
+        spans = np.full(len(df), float(default_span), dtype=np.float64)
+    spans = np.where(spans < 1e-6, 1.0, spans)
+
+    y_wt = df["y_wt"].to_numpy(dtype=np.float64)
+    ya = (df["y_a"].to_numpy(dtype=np.float64) - y_wt) / spans
+    yb = (df["y_b"].to_numpy(dtype=np.float64) - y_wt) / spans
+    return np.column_stack(
+        [ya, yb, ya + yb, np.minimum(ya, yb), np.maximum(ya, yb)]
+    ).astype(np.float32)
 
 
 def compute_tabular_aa_features(df: pd.DataFrame) -> np.ndarray:

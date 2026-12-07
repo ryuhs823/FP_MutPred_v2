@@ -37,7 +37,7 @@ Wild-type crystal structures are fetched from RCSB PDB and sequence-aligned to D
 1. **`random`**: Stratified 80/10/10 reference baseline across all 5 datasets.
 2. **`held_out_pairs`** (CTX-M-14, GB1 & KRAS–RAF1): 70/15/15 split over canonical unordered position pairs `(min(pos_a, pos_b), max(pos_a, pos_b))`, stratified by `(shell_pair, pair_has_rescue)`. Zero pair overlap across splits.
 3. **`held_out_rescue`** (all 5 datasets): 70/15/15 split over unique deleterious 1st-shell single mutations `(pos_a, mut_a)`, stratified by rescue tier. Cross-slot rows containing held-out mutations in `(pos_b, mut_b)` are excluded from training, guaranteeing zero mutation leakage in either slot.
-4. **`lopo` (Leave-One-Protein-Out)**: Zero-shot cross-protein transfer across all **four** protein families (`ctxm14`, `trpb`, `gb1`, `kras`). `ctxm14_amp` and `ctxm14_ctx` are always held out together so CTX-M-14 never leaks across substrates. Targets are per-dataset $z$-scored on source training folds only and unscaled using source-only statistics.
+4. **`lopo` (Leave-One-Protein-Out)**: Zero-shot cross-protein transfer across all **four** protein families (`ctxm14`, `trpb`, `gb1`, `kras`). `ctxm14_amp` and `ctxm14_ctx` are always held out together so CTX-M-14 never leaks across substrates. Targets and single-mutant inputs are normalized per dataset by each assay's zero-leakage **single-mutant floor span** (`|q_0.02(y_single - y_WT)|`, mapping WT $\to 0$ and dead floor $\to -1$ strictly from `y_a, y_b, y_wt` without ever touching double-mutant labels), with protein-family balanced sample weights so small landscapes (TrpB) contribute equally to large ones (CTX-M-14, GB1).
 
 ### Features & Models (`src/features.py`, `src/models.py`)
 * **Disk-Cached Frozen ESM-2 Embeddings:** `facebook/esm2_t12_35M_UR50D` (480-dim) is run once on WT + single mutants only (**4,138 single mutants** across all 4 proteins: 323 CTX-M-14, 76 TrpB, 1,045 GB1, 2,694 KRAS; **35.3s total** on Apple Silicon `mps`) to cache $\Delta h_i = h_i^{\text{mut}} - h_i^{\text{WT}}$ and masked marginal log-likelihood ratios to `data/cache/*.pt`.
@@ -45,8 +45,8 @@ Wild-type crystal structures are fetched from RCSB PDB and sequence-aligned to D
 * **Evaluated Models:**
   1. **Additive Baseline:** $\hat{y}_{AB} = y_A + y_B - y_{\text{WT}}$ ($\hat{\Delta}_{\text{epi}} = 0$).
   2. **Zero-Shot ESM-2:** Unsupervised masked marginal LLR sum ($\text{LLR}_A + \text{LLR}_B$).
-  3. **LightGBM:** Gradient-boosted trees on 98 tabular features (80 one-hot AA + 6 physicochemical deltas + 12 3D geometry).
-  4. **PyTorch Pairwise Interaction Network (`pytorch_seq_only` vs. `pytorch_seq_plus_3d`):** Weight-shared projection ($\Delta h \to d=64$, LayerNorm, GELU, Dropout 0.2), bilinear + Hadamard + $|\Delta z|$ interaction block, optional 3D structural encoder with learned FiLM-style interaction gating (`seq_plus_3d`), trained with AdamW, Huber loss, and early stopping on validation Spearman $\rho(\Delta_{\text{epi}})$.
+  3. **LightGBM:** Gradient-boosted trees on 98 tabular features (80 one-hot AA + 6 physicochemical deltas + 12 3D geometry), augmented in LOPO with 5 floor-normalized single-mutant global-epistasis features under positive `monotone_constraints`.
+  4. **PyTorch Pairwise Interaction Network (`pytorch_seq_only` vs. `pytorch_seq_plus_3d`):** Weight-shared projection ($\Delta h \to d=64$ within-protein / $d=32$ LOPO, LayerNorm, GELU, Dropout), bilinear + Hadamard + $|\Delta z|$ interaction block, optional 3D structural encoder with learned FiLM-style interaction gating (`seq_plus_3d`), trained with AdamW, Huber loss, and early stopping on validation Spearman $\rho$. In LOPO, a bounded **Saturating Monotonic Global Epistasis** block (`SaturatingMonotonicGlobalEpistasis`) + 9-dim biophysical complementarity encoder decomposes cross-protein epistasis into universal monotonic floor/ceiling saturation plus a 3D/ESM-2 pairwise residual.
 
 ---
 
@@ -156,26 +156,26 @@ Full 95-row benchmark metrics are in [`results/tables/benchmark_metrics.csv`](re
 
 | Target Dataset | Split | Model | $\rho(y_{AB})$ | RMSE($y_{AB}$) | $\rho(\Delta_{\text{epi}})$ | AUROC | AUPRC | Top-5 Hit | Top-10 Hit |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `ctxm14_amp` | `lopo` | `additive` | **0.8559** | 1.5512 | 0.0000 | 0.9474 | 0.0618 | 0.5273 | 0.6000 |
-| `ctxm14_amp` | `lopo` | `lightgbm` | 0.8465 | **1.2588** | **0.3039** | **0.9493** | **0.0970** | 0.5273 | 0.6182 |
-| `ctxm14_amp` | `lopo` | `pytorch_seq_only` | 0.8505 | 1.4706 | 0.0142 | 0.9466 | 0.0638 | **0.5455** | **0.6364** |
-| `ctxm14_amp` | `lopo` | `pytorch_seq_plus_3d` | 0.8502 | 1.4071 | 0.1545 | 0.9454 | 0.0646 | 0.4545 | **0.6364** |
+| `ctxm14_amp` | `lopo` | `additive` | 0.8559 | 1.5512 | 0.0000 | 0.9474 | 0.0618 | **0.5273** | 0.6000 |
+| `ctxm14_amp` | `lopo` | `lightgbm` | 0.8057 | **0.8010** | 0.7831 | 0.9466 | 0.0624 | 0.5091 | 0.5818 |
+| `ctxm14_amp` | `lopo` | `pytorch_seq_only` | **0.8564** | 0.8219 | **0.8323** | 0.9491 | 0.0677 | 0.4909 | 0.6182 |
+| `ctxm14_amp` | `lopo` | `pytorch_seq_plus_3d` | 0.8408 | 0.8048 | 0.8036 | **0.9494** | **0.0941** | **0.5273** | **0.6364** |
 | `ctxm14_ctx` | `lopo` | `additive` | **0.7883** | 1.7353 | 0.0000 | **0.9539** | 0.0264 | **0.5122** | 0.6341 |
-| `ctxm14_ctx` | `lopo` | `lightgbm` | 0.7564 | **1.3479** | **0.2846** | 0.9472 | 0.0262 | 0.4878 | **0.7317** |
-| `ctxm14_ctx` | `lopo` | `pytorch_seq_only` | 0.7795 | 1.6305 | -0.0126 | 0.9519 | 0.0265 | 0.4878 | 0.7073 |
-| `ctxm14_ctx` | `lopo` | `pytorch_seq_plus_3d` | 0.7744 | 1.5552 | 0.1369 | 0.9502 | **0.0268** | 0.4634 | **0.7317** |
-| `trpb` | `lopo` | `additive` | **0.6876** | 0.9316 | 0.0000 | **0.9509** | **0.3851** | 0.4286 | 0.4286 |
-| `trpb` | `lopo` | `lightgbm` | 0.6039 | 0.8610 | **0.1635** | 0.8894 | 0.1631 | 0.4286 | 0.4286 |
-| `trpb` | `lopo` | `pytorch_seq_only` | 0.6391 | 0.8605 | 0.0199 | 0.9298 | 0.2110 | 0.4286 | 0.5714 |
-| `trpb` | `lopo` | `pytorch_seq_plus_3d` | 0.6521 | **0.8197** | 0.1172 | 0.9222 | 0.1246 | 0.5714 | 0.7143 |
-| `gb1` | `lopo` | `additive` | **0.9461** | **0.5090** | 0.0000 | **0.9716** | **0.7267** | **0.8406** | 0.8406 |
-| `gb1` | `lopo` | `lightgbm` | 0.8939 | 0.9547 | **0.1006** | 0.9654 | 0.5461 | 0.7826 | **0.8696** |
-| `gb1` | `lopo` | `pytorch_seq_only` | 0.9262 | 0.6915 | -0.0009 | 0.9611 | 0.5260 | 0.7826 | 0.8116 |
-| `gb1` | `lopo` | `pytorch_seq_plus_3d` | 0.9111 | 0.7350 | 0.0232 | 0.9465 | 0.4370 | 0.7391 | 0.7971 |
-| `kras_raf1` | `lopo` | `additive` | **0.9389** | **0.2365** | 0.0000 | **0.8460** | 0.0662 | **0.9286** | **0.9286** |
-| `kras_raf1` | `lopo` | `lightgbm` | 0.5365 | 0.5237 | **0.2773** | 0.6804 | 0.0211 | 0.5714 | **0.9286** |
-| `kras_raf1` | `lopo` | `pytorch_seq_only` | 0.6255 | 0.8179 | 0.0511 | 0.7325 | 0.0208 | 0.7143 | 0.7857 |
-| `kras_raf1` | `lopo` | `pytorch_seq_plus_3d` | 0.7687 | 0.5826 | 0.0545 | 0.7353 | 0.0327 | 0.6429 | 0.8571 |
+| `ctxm14_ctx` | `lopo` | `lightgbm` | 0.6802 | **0.7697** | 0.8013 | 0.9481 | **0.0269** | 0.4878 | 0.6585 |
+| `ctxm14_ctx` | `lopo` | `pytorch_seq_only` | 0.7836 | 0.8208 | **0.8255** | 0.9525 | 0.0262 | 0.4878 | **0.7073** |
+| `ctxm14_ctx` | `lopo` | `pytorch_seq_plus_3d` | 0.7539 | 0.8137 | 0.7803 | 0.9455 | 0.0258 | 0.4634 | 0.6585 |
+| `trpb` | `lopo` | `additive` | **0.6876** | 0.9316 | 0.0000 | 0.9509 | 0.3851 | 0.4286 | 0.4286 |
+| `trpb` | `lopo` | `lightgbm` | 0.6675 | 0.7759 | 0.5258 | 0.9440 | 0.2395 | 0.4286 | 0.5714 |
+| `trpb` | `lopo` | `pytorch_seq_only` | 0.6652 | **0.7116** | **0.5992** | **0.9632** | **0.3873** | 0.4286 | 0.8571 |
+| `trpb` | `lopo` | `pytorch_seq_plus_3d` | 0.6671 | 0.7267 | 0.5892 | 0.9551 | 0.2812 | 0.2857 | 0.7143 |
+| `gb1` | `lopo` | `additive` | **0.9461** | 0.5090 | 0.0000 | **0.9716** | **0.7267** | **0.8406** | 0.8406 |
+| `gb1` | `lopo` | `lightgbm` | 0.9368 | 0.4263 | **0.2180** | 0.9588 | 0.4941 | 0.7971 | **0.8696** |
+| `gb1` | `lopo` | `pytorch_seq_only` | 0.9406 | **0.4167** | 0.1843 | 0.9638 | 0.6111 | 0.8261 | 0.8551 |
+| `gb1` | `lopo` | `pytorch_seq_plus_3d` | 0.9406 | 0.4173 | 0.2042 | 0.9671 | 0.6403 | **0.8406** | 0.8551 |
+| `kras_raf1` | `lopo` | `additive` | **0.9389** | 0.2365 | 0.0000 | **0.8460** | 0.0662 | **0.9286** | **0.9286** |
+| `kras_raf1` | `lopo` | `lightgbm` | 0.9222 | 0.1441 | 0.3506 | 0.8121 | 0.0501 | **0.9286** | **0.9286** |
+| `kras_raf1` | `lopo` | `pytorch_seq_only` | 0.9276 | 0.1363 | 0.4219 | 0.8253 | 0.0548 | 0.7857 | 0.8571 |
+| `kras_raf1` | `lopo` | `pytorch_seq_plus_3d` | 0.9290 | **0.1347** | **0.4393** | 0.8436 | 0.0544 | 0.8571 | 0.8571 |
 
 *(Note: `zero_shot_esm2` achieves the highest Hit@5/Hit@10 on `trpb` LOPO at `0.8571`/`1.0000` and highest AUPRC on `kras_raf1` LOPO at `0.0796`; see [`results/tables/lopo_metrics.csv`](results/tables/lopo_metrics.csv) for all 25 rows.)*
 
@@ -196,13 +196,13 @@ Full 95-row benchmark metrics are in [`results/tables/benchmark_metrics.csv`](re
 | Unseen `1st-2nd` | `trpb` | `held_out_rescue` | 0.1885 | **0.2464** | **+0.0578** | +0.0611 |
 | Unseen `1st-2nd` | `gb1` | `held_out_rescue` | 0.6232 | **0.6248** | **+0.0016** | **-0.0032** |
 | Unseen `1st-2nd` | `kras_raf1` | `held_out_rescue` | 0.8275 | **0.8661** | **+0.0386** | **-0.0339** |
-| All Pairs (LOPO) | `ctxm14_amp` | `lopo` | 0.0142 | **0.1545** | **+0.1403** | **-0.0635** |
-| All Pairs (LOPO) | `ctxm14_ctx` | `lopo` | -0.0126 | **0.1369** | **+0.1494** | **-0.0753** |
-| All Pairs (LOPO) | `trpb` | `lopo` | 0.0199 | **0.1172** | **+0.0973** | **-0.0408** |
-| All Pairs (LOPO) | `gb1` | `lopo` | -0.0009 | **0.0232** | **+0.0241** | +0.0435 |
-| All Pairs (LOPO) | `kras_raf1` | `lopo` | 0.0511 | **0.0545** | **+0.0034** | **-0.2354** |
+| All Pairs (LOPO) | `ctxm14_amp` | `lopo` | **0.8323** | 0.8036 | -0.0286 | **-0.0171** |
+| All Pairs (LOPO) | `ctxm14_ctx` | `lopo` | **0.8255** | 0.7803 | -0.0452 | **-0.0071** |
+| All Pairs (LOPO) | `trpb` | `lopo` | **0.5992** | 0.5892 | -0.0100 | +0.0150 |
+| All Pairs (LOPO) | `gb1` | `lopo` | 0.1843 | **0.2042** | **+0.0198** | +0.0006 |
+| All Pairs (LOPO) | `kras_raf1` | `lopo` | 0.4219 | **0.4393** | **+0.0174** | **-0.0016** |
 
-Adding 3D structural geometry consistently improves generalization wherever residue identity or protein fold shifts: it lifts $\rho(\Delta_{\text{epi}})$ on **8 of 9** unseen `1st-2nd` shell-pair benchmarks, improves cross-protein LOPO $\rho(\Delta_{\text{epi}})$ on **all 5 targets** (reaching `0.3511` on `ctxm14_amp` and `0.2432` on `ctxm14_ctx` within LOPO `1st-2nd` pairs), and lowers LOPO RMSE on **4 of 5** targets (including `-0.2354` on `kras_raf1`).
+Adding 3D structural geometry lifts $\rho(\Delta_{\text{epi}})$ on **8 of 9** within-protein unseen `1st-2nd` shell-pair benchmarks, improves cross-protein LOPO $\rho(\Delta_{\text{epi}})$ on both protein–protein binding interfaces (`gb1` `+0.0198`, `kras_raf1` `+0.0174`), and lowers LOPO RMSE on **3 of 5** targets (`ctxm14_amp`, `ctxm14_ctx`, `kras_raf1`), while floor-normalized monotonic global epistasis cuts zero-shot LOPO RMSE by **18–53% below the Additive baseline across all 5 targets**.
 
 ---
 
@@ -280,7 +280,7 @@ Launch with `.venv/bin/streamlit run app/demo.py`. The app is wired directly to 
 
 ## 7. Limitations & Future Work
 
-1. **Honest LOPO Cross-Protein Transfer Boundary:** Adding 3D structural geometry consistently improves PyTorch Interaction Net zero-shot epistasis correlation on all 5 LOPO targets (`seq_only` $\rho(\Delta_{\text{epi}}) \in [-0.013, +0.051]$ $\to$ `seq_plus_3d` $\in [+0.023, +0.154]$, and up to `0.351` on CTX-M-14 Amp `1st-2nd` pairs), yet **zero-shot cross-protein epistasis prediction remains challenging**. In particular, transferring to protein–protein binding interfaces (GB1 and KRAS–RAF1) yields modest epistasis correlation for PyTorch ($\rho(\Delta_{\text{epi}}) = 0.023\text{--}0.054$; LightGBM reaches `0.101` on GB1 and `0.277` on KRAS–RAF1), and the simple additive expectation still outperforms zero-shot transfer on overall $y_{AB}$ Spearman $\rho$ across all 5 LOPO targets when assay scales and global nonlinearities differ across folds. Bridging this gap will likely require training across a broader multi-protein DMS corpus (e.g., ProteinGym multi-mutant assays) with explicit assay-nonlinearity calibration (global epistasis links).
+1. **LOPO Cross-Protein Transfer — Global vs. Specific Epistasis:** Zero-leakage single-mutant floor normalization + bounded monotonic global epistasis dramatically improves zero-shot LOPO transfer across all 5 targets—lifting PyTorch $\rho(\Delta_{\text{epi}})$ to `0.804` (`ctxm14_amp`), `0.780` (`ctxm14_ctx`), `0.589` (`trpb`), `0.439` (`kras_raf1`), and `0.204` (`gb1`), and cutting RMSE by **18–53% below the Additive baseline on all 5 targets**. However, much of this zero-shot gain comes from universal global epistasis (floor/ceiling saturation); predicting **fold-specific local structural epistasis** on an unseen protein (especially on small binding domains like GB1 where $\rho(\Delta_{\text{epi}}) = 0.204$ and overall $\rho(y_{AB})$ remains near the additive ceiling) will require training across a much broader multi-protein DMS corpus (e.g., 15–30+ ProteinGym multi-mutant assays) with structure-conditioned inverse-folding embeddings (`ESM-IF1`, `ProteinMPNN`, or `ThermoMPNN`).
 2. **Assay Scale Heterogeneity Across Proteins:** While CTX-M-14, TrpB, and GB1 share a common $\log_{10}$ relative-to-WT scale ($\tau_{\text{rescue}} = -0.15$), KRAS–RAF1 DiMSum bindingPCA scores are normalized per block with stop codons near $-1.0$ and therefore use a scale-aware partial rescue cutoff ($y_{AB} > -0.50$, gain $\ge +0.10$). Additionally, KRAS residues beyond position 167 (disordered C-terminal tail absent from `6VJJ`) are excluded from 3D analysis.
 3. **Static Wild-Type Crystal Structures:** 3D features are computed on static wild-type crystal structures (`1YLT`, `8VHH`, `1FCC`, `6VJJ`), which cannot directly capture mutant-induced loop rearrangements, water-network remodeling, or steric clash relief in double mutants. Incorporating fast side-chain repacking / $\Delta\Delta G$ predictors (FoldX, Rosetta, or ThermoMPNN) or equivariant 3D graph encoders is a natural next step.
 4. **Substrate-Blind Features in CTX-M-14:** As Figure 4 demonstrates, second-shell rescues shift dramatically between ampicillin and cefotaxime (`Y105W + N106Q` vs. `Y105W + N106Y`). Currently, separate models are trained per substrate; conditioning on bound ligand geometry (e.g., ampicillin in `7K2Y` and cefotaxime in `4PM5`) would allow predicting substrate-specific rescue directly.
