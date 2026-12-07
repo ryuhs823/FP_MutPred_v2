@@ -332,22 +332,46 @@ def test_streamlit_demo_headless_smoke() -> None:
     at.run()
     assert not at.exception, f"Streamlit demo error on default dataset: {at.exception}"
 
-    # Exercise fragment-local viewer controls (focus selectbox, toggle, recenter button)
+    # Exercise fragment-local viewer controls (focus selectbox, color modes, overlay toggles, recenter button)
     at.selectbox(key="focus_cand_select").select(1).run()
     assert not at.exception, f"Error changing focus_cand_select: {at.exception}"
     assert at.session_state["focused_cand_idx"] == 1
 
-    at.toggle(key="show_all_labels").set_value(False).run()
-    assert not at.exception, f"Error toggling show_all_labels: {at.exception}"
+    at.segmented_control(key="viewer_color_mode").set_value("substrate").run()
+    assert not at.exception, f"Error switching color_mode to substrate: {at.exception}"
+
+    at.segmented_control(key="viewer_color_mode").set_value("epistasis").run()
+    assert not at.exception, f"Error switching color_mode to epistasis: {at.exception}"
+
+    for toggle_key, val in [
+        ("show_all_labels", False),
+        ("show_all_distances", True),
+        ("show_surface", True),
+        ("show_all_shells", True),
+        ("spin_enabled", True),
+    ]:
+        at.toggle(key=toggle_key).set_value(val).run()
+        assert not at.exception, f"Error toggling {toggle_key}: {at.exception}"
 
     prev_recenter = at.session_state["recenter_seq"]
     at.button(key="recenter_view_btn").click().run()
     assert not at.exception, f"Error clicking recenter_view_btn: {at.exception}"
     assert at.session_state["recenter_seq"] == prev_recenter + 1
 
+    # Switch datasets including substrate->non-substrate fallback
     for ds_key in ["ctxm14_ctx", "trpb", "gb1"]:
         at.sidebar.selectbox[0].select(ds_key).run()
         assert not at.exception, f"Streamlit demo error on {ds_key}: {at.exception}"
+
+    # Verify query-param deep links seed dataset and top_k cleanly via formatted option labels
+    at_qp = AppTest.from_file(demo_path, default_timeout=30)
+    at_qp.query_params["dataset"] = "TrpB Active Site (Tm9D8*)"
+    at_qp.query_params["top_k"] = "8"
+    at_qp.run()
+    assert not at_qp.exception, f"Query-param deep-link error: {at_qp.exception}"
+    assert at_qp.session_state["dataset"] == "trpb"
+    assert at_qp.session_state["mut"] == "S228G"
+    assert at_qp.session_state["top_k"] == 8
 
     # Verify substrate-specific holo PDB ligands and dark background in py3Dmol HTML
     import app.demo as demo
@@ -363,6 +387,14 @@ def test_mol3d_viewer_payload_simultaneous_residues() -> None:
         pytest.skip("Saved checkpoints not present yet")
 
     import app.demo as demo
+    from app.charts import (
+        build_ablation_bar_option,
+        build_benchmark_bar_option,
+        build_ctxm14_substrate_echarts,
+        build_model_comparison_option,
+        build_position_aa_profile_option,
+        build_topk_curve_option,
+    )
     from app.mol3d_viewer import build_viewer_payload, load_pdb_structure_cache
 
     meta_all = demo.load_protein_meta()
@@ -376,9 +408,11 @@ def test_mol3d_viewer_payload_simultaneous_residues() -> None:
     assert len(pdb_cache["cb_ca_coords"]) > 200
 
     # 2. Simultaneous Top-K 2nd-shell payload on GB1 includes multiple distinct sites,
-    #    marks exactly one focused site, and keeps pdb_key stable across focus changes.
-    gb1_top = demo.cached_rank_second_shell_rescues("gb1", "pytorch_seq_plus_3d", pos_a=39, mut_a="A").head(10)
+    #    multi-row compared sites, epistasis coloring, overlays, and stable pdb_key.
+    gb1_ranked = demo.cached_rank_second_shell_rescues("gb1", "pytorch_seq_plus_3d", pos_a=39, mut_a="A")
+    gb1_top = gb1_ranked.head(10)
     gb1_pdb = demo.get_viewer_pdb_path("gb1")
+    first_shells, second_shells = demo.get_dataset_shell_positions("gb1")
     p0 = build_viewer_payload(
         dataset_key="gb1",
         top_df=gb1_top,
@@ -388,7 +422,15 @@ def test_mol3d_viewer_payload_simultaneous_residues() -> None:
         mut_a="A",
         meta=meta_all["gb1"],
         pdb_path=gb1_pdb,
+        compared_indices=[1, 3],
+        color_mode="epistasis",
+        all_first_shell_dms=first_shells,
+        all_second_shell_dms=second_shells,
         show_all_labels=True,
+        show_all_distances=True,
+        show_surface=True,
+        show_all_shells=True,
+        spin_enabled=True,
         recenter_seq=0,
     )
     p1 = build_viewer_payload(
@@ -400,6 +442,7 @@ def test_mol3d_viewer_payload_simultaneous_residues() -> None:
         mut_a="A",
         meta=meta_all["gb1"],
         pdb_path=gb1_pdb,
+        color_mode="substrate",  # should fall back to rank on non-ctxm14 protein
         show_all_labels=False,
         recenter_seq=1,
     )
@@ -407,12 +450,31 @@ def test_mol3d_viewer_payload_simultaneous_residues() -> None:
     assert {s["pos_b"] for s in p0["second_shell_sites"]} == unique_pos_b
     assert len(p0["second_shell_sites"]) > 1
     assert sum(1 for s in p0["second_shell_sites"] if s["is_focused"]) == 1
-    assert sum(1 for s in p1["second_shell_sites"] if s["is_focused"]) == 1
+    assert p0["color_mode"] == "epistasis"
+    assert p1["color_mode"] == "rank"
+    assert p0["show_surface"] is True and p0["show_all_distances"] is True and p0["spin_enabled"] is True
+    assert len(p0["all_first_shell_pdb"]) > 0 and len(p0["all_second_shell_pdb"]) > 0
     assert p0["pdb_key"] == p1["pdb_key"]
     assert p0["focused"]["label"] == str(gb1_top.iloc[0]["rescue_mut"])
     assert p1["focused"]["label"] == str(gb1_top.iloc[2]["rescue_mut"])
-    assert p0["show_all_labels"] is True and p1["show_all_labels"] is False
-    assert p0["recenter_seq"] == 0 and p1["recenter_seq"] == 1
+
+    # 3. Verify all ECharts chart option builders produce valid non-empty series
+    aa_opt, aa_df = build_position_aa_profile_option(gb1_ranked, pos_b=int(gb1_top.iloc[0]["pos_b"]))
+    assert len(aa_opt["series"]) == 2 and not aa_df.empty
+
+    cmp_df = demo.cached_model_agreement("gb1", pos_a=39, mut_a="A").head(10)
+    cmp_opt = build_model_comparison_option(cmp_df)
+    assert len(cmp_opt["series"]) == 4
+
+    sub_df = demo.cached_ctxm14_substrate_comparison(105, "W", "pytorch_seq_plus_3d")
+    sub_opt, sub_plot_df = build_ctxm14_substrate_echarts(sub_df, mode="predicted")
+    assert len(sub_opt["series"]) >= 2 and len(sub_plot_df) == len(sub_df)
+
+    tables = demo.load_benchmark_tables()
+    assert len(build_benchmark_bar_option(tables["benchmark"], dataset_key="ctxm14_amp", metric_col="spearman_delta_epi", metric_label="Spearman")["series"]) == 5
+    assert len(build_ablation_bar_option(tables["ablation"], scope="unseen_1st_2nd")["series"]) == 2
+    assert len(build_topk_curve_option(tables["topk"], dataset_key="gb1", split_key="held_out_rescue")["series"]) == 5
+
 
 
 

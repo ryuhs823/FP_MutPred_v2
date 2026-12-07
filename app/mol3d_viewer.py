@@ -2,15 +2,16 @@
 
 Registers a single ``st.components.v2.component`` at module import time so the
 WebGL crystal-structure model loads once per PDB file and updates residue
-highlights, labels, and distance cylinders in place without reloading the model
-or resetting the camera.
+highlights, coloring modes, hover tooltips, pocket surfaces, labels, and
+multi-candidate distance cylinders in place without reloading the model or
+resetting the camera.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -20,7 +21,35 @@ from Bio.PDB import PDBParser
 from src.data_utils import CTXM14_CATALYTIC_POSITIONS
 from src.splits import DATASET_TO_PROTEIN
 
-_KEEP_PDB_RECORDS = ("ATOM  ", "HETATM", "HELIX ", "SHEET ", "TER", "END")
+_SUBSTRATE_CLASS_COLORS: Dict[str, str] = {
+    "Shared (Amp + Ctx)": "#00E676",
+    "Amp-only": "#29B6F6",
+    "Ctx-only": "#FF7043",
+    "Non-rescue": "#90A4AE",
+}
+
+_EPI_RAMP_RGB: List[Tuple[int, int, int]] = [
+    (59, 82, 139),    # low delta_epi (indigo-slate)
+    (33, 145, 140),   # mid-low (teal)
+    (94, 201, 98),    # mid-high (emerald)
+    (253, 231, 37),   # high delta_epi (bright gold)
+]
+
+
+def _interp_epi_hex(value: float, vmin: float, vmax: float) -> str:
+    """Map a scalar predicted delta_epi value onto a Viridis-inspired hex color."""
+    if vmax <= vmin + 1e-9:
+        r, g, b = _EPI_RAMP_RGB[2]
+        return f"#{r:02X}{g:02X}{b:02X}"
+    t = max(0.0, min(1.0, (float(value) - float(vmin)) / (float(vmax) - float(vmin))))
+    scaled = t * (len(_EPI_RAMP_RGB) - 1)
+    lo = int(scaled)
+    hi = min(len(_EPI_RAMP_RGB) - 1, lo + 1)
+    frac = scaled - lo
+    r = int(round(_EPI_RAMP_RGB[lo][0] * (1.0 - frac) + _EPI_RAMP_RGB[hi][0] * frac))
+    g = int(round(_EPI_RAMP_RGB[lo][1] * (1.0 - frac) + _EPI_RAMP_RGB[hi][1] * frac))
+    b = int(round(_EPI_RAMP_RGB[lo][2] * (1.0 - frac) + _EPI_RAMP_RGB[hi][2] * frac))
+    return f"#{r:02X}{g:02X}{b:02X}"
 
 
 def _strip_pdb_for_viewer(raw_pdb_text: str, keep_chains: Tuple[str, ...]) -> str:
@@ -99,10 +128,19 @@ def build_viewer_payload(
     meta: Dict[str, Any],
     pdb_path: Path,
     ligand_cfg: Optional[Dict[str, Any]] = None,
+    compared_indices: Optional[Sequence[int]] = None,
+    color_mode: str = "rank",
+    substrate_class_by_pos: Optional[Dict[int, str]] = None,
+    all_first_shell_dms: Optional[Sequence[int]] = None,
+    all_second_shell_dms: Optional[Sequence[int]] = None,
     show_all_labels: bool = True,
+    show_all_distances: bool = False,
+    show_surface: bool = False,
+    show_all_shells: bool = False,
+    spin_enabled: bool = False,
     recenter_seq: int = 0,
 ) -> Dict[str, Any]:
-    """Build JSON payload describing the 1st-shell site and all Top-K 2nd-shell sites simultaneously."""
+    """Build JSON payload describing the 1st-shell site, all Top-K 2nd-shell sites, and compare sites."""
     protein = DATASET_TO_PROTEIN[dataset_key]
     chain_id = str(meta["chain_id"])
     partner_chain_id = str(meta["partner_chain_id"]) if protein == "gb1" else None
@@ -123,6 +161,35 @@ def build_viewer_payload(
     pdb_res_a = int(dms_to_pdb[pos_a])
     pdb_res_focused = int(dms_to_pdb[focused_pos_b])
 
+    # Additional multi-selected comparison candidates (distinct positions from focused)
+    compared_candidates: List[Dict[str, Any]] = []
+    compared_pos_set = set()
+    if compared_indices:
+        for raw_idx in compared_indices:
+            ci = int(raw_idx)
+            if ci < 0 or ci >= len(top_df) or ci == clamped_idx:
+                continue
+            crow = top_df.iloc[ci]
+            cpb = int(crow["pos_b"])
+            if cpb == focused_pos_b or cpb in compared_pos_set:
+                continue
+            pdb_cpb = int(dms_to_pdb[cpb])
+            if pdb_cpb not in coords:
+                continue
+            compared_pos_set.add(cpb)
+            compared_candidates.append(
+                {
+                    "rank": int(crow["rank"]),
+                    "pos_b": cpb,
+                    "pdb_res": pdb_cpb,
+                    "label": str(crow["rescue_mut"]),
+                    "cb_dist": float(crow["cb_dist_A"]),
+                    "pred_delta_epi": float(crow["pred_delta_epi"]),
+                    "exp_is_rescue": int(crow["exp_is_rescue"]) == 1,
+                    "xyz": coords[pdb_cpb],
+                }
+            )
+
     # Aggregate Top-K candidates by unique 2nd-shell position so all sites render simultaneously
     grouped_sites: Dict[int, Dict[str, Any]] = {}
     for _, row in top_df.iterrows():
@@ -133,23 +200,30 @@ def build_viewer_payload(
         rank_val = int(row["rank"])
         mut_label = str(row["rescue_mut"])
         is_res = int(row["exp_is_rescue"]) == 1
+        pred_epi = float(row["pred_delta_epi"])
         if pb not in grouped_sites:
+            sub_cls = substrate_class_by_pos.get(pb, "Non-rescue") if substrate_class_by_pos else None
             grouped_sites[pb] = {
                 "pos_b": pb,
                 "pdb_res": pdb_pb,
                 "wt_b": str(row["wt_b"]),
                 "best_rank": rank_val,
                 "top_muts": [mut_label],
-                "best_pred_delta_epi": float(row["pred_delta_epi"]),
+                "best_pred_delta_epi": pred_epi,
                 "cb_dist": float(row["cb_dist_A"]),
+                "dist_site_b": float(row["dist_site_b_A"]),
                 "has_true_rescue": is_res,
+                "substrate_class": sub_cls,
                 "xyz": coords[pdb_pb],
                 "is_focused": pb == focused_pos_b,
+                "is_compared": pb in compared_pos_set,
             }
         else:
             site = grouped_sites[pb]
             if mut_label not in site["top_muts"]:
                 site["top_muts"].append(mut_label)
+            if pred_epi > float(site["best_pred_delta_epi"]):
+                site["best_pred_delta_epi"] = pred_epi
             if is_res:
                 site["has_true_rescue"] = True
 
@@ -157,6 +231,12 @@ def build_viewer_payload(
         grouped_sites.values(),
         key=lambda s: int(s["best_rank"]),
     )
+
+    epi_vals = [float(s["best_pred_delta_epi"]) for s in second_shell_sites]
+    epi_min = min(epi_vals) if epi_vals else 0.0
+    epi_max = max(epi_vals) if epi_vals else 1.0
+
+    effective_color_mode = color_mode if (color_mode != "substrate" or protein == "ctxm14") else "rank"
     for site in second_shell_sites:
         muts = site["top_muts"]
         star = " ★" if site["has_true_rescue"] else ""
@@ -164,6 +244,15 @@ def build_viewer_payload(
             site["short_label"] = f"#{site['best_rank']} {muts[0]}{star}"
         else:
             site["short_label"] = f"#{site['best_rank']} {site['wt_b']}{site['pos_b']} ({len(muts)} muts){star}"
+        site["epi_color"] = _interp_epi_hex(float(site["best_pred_delta_epi"]), epi_min, epi_max)
+        sub_cls = site.get("substrate_class") or "Non-rescue"
+        site["substrate_color"] = _SUBSTRATE_CLASS_COLORS.get(sub_cls, "#90A4AE")
+        if effective_color_mode == "epistasis":
+            site["display_color"] = site["epi_color"]
+        elif effective_color_mode == "substrate":
+            site["display_color"] = site["substrate_color"]
+        else:
+            site["display_color"] = "#81C784" if site["has_true_rescue"] else "#4DB6AC"
 
     ligand_payload: Optional[Dict[str, Any]] = None
     if protein == "ctxm14" and ligand_cfg is not None:
@@ -186,6 +275,16 @@ def build_viewer_payload(
     catalytic_pdb_resi = (
         [int(dms_to_pdb[p]) for p in CTXM14_CATALYTIC_POSITIONS] if protein == "ctxm14" else []
     )
+    all_first_pdb = (
+        sorted({int(dms_to_pdb[int(p)]) for p in all_first_shell_dms if int(p) in dms_to_pdb})
+        if all_first_shell_dms
+        else []
+    )
+    all_second_pdb = (
+        sorted({int(dms_to_pdb[int(p)]) for p in all_second_shell_dms if int(p) in dms_to_pdb})
+        if all_second_shell_dms
+        else []
+    )
 
     return {
         "pdb_key": f"{dataset_key}::{pdb_cache['pdb_name']}",
@@ -195,6 +294,8 @@ def build_viewer_payload(
         "chain_id": chain_id,
         "partner_chain_id": partner_chain_id,
         "catalytic_pdb_resi": catalytic_pdb_resi,
+        "all_first_shell_pdb": all_first_pdb,
+        "all_second_shell_pdb": all_second_pdb,
         "ligand": ligand_payload,
         "first_shell": {
             "pos_a": int(pos_a),
@@ -212,8 +313,15 @@ def build_viewer_payload(
             "exp_is_rescue": int(insp["exp_is_rescue"]) == 1,
             "xyz": coords[pdb_res_focused],
         },
+        "compared": compared_candidates,
         "second_shell_sites": second_shell_sites,
+        "color_mode": effective_color_mode,
+        "epi_range": [float(epi_min), float(epi_max)],
         "show_all_labels": bool(show_all_labels),
+        "show_all_distances": bool(show_all_distances),
+        "show_surface": bool(show_surface),
+        "show_all_shells": bool(show_all_shells),
+        "spin_enabled": bool(spin_enabled),
         "recenter_seq": int(recenter_seq),
     }
 
@@ -221,6 +329,7 @@ def build_viewer_payload(
 _VIEWER_HTML = """
 <div class="fp-mol-viewer-shell">
   <div class="fp-mol-canvas" role="img" aria-label="Interactive 3D wild-type protein structure viewer"></div>
+  <div class="fp-mol-hover-card" hidden></div>
   <div class="fp-mol-status" aria-live="polite">Loading 3D structure...</div>
 </div>
 """
@@ -229,10 +338,10 @@ _VIEWER_CSS = """
 .fp-mol-viewer-shell {
   position: relative;
   width: 100%;
-  height: 455px;
+  height: 465px;
   background: #0e1117;
   border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   overflow: hidden;
   box-sizing: border-box;
 }
@@ -240,6 +349,31 @@ _VIEWER_CSS = """
   position: relative;
   width: 100%;
   height: 100%;
+}
+.fp-mol-viewer-shell .fp-mol-hover-card {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 25;
+  max-width: 240px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-family: var(--st-font, system-ui, -apple-system, sans-serif);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #f1f5f9;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+.fp-mol-viewer-shell .fp-mol-hover-title {
+  font-weight: 700;
+  color: #69f0ae;
+  margin-bottom: 2px;
+}
+.fp-mol-viewer-shell .fp-mol-hover-meta {
+  color: #cbd5e1;
 }
 .fp-mol-viewer-shell .fp-mol-status {
   position: absolute;
@@ -252,7 +386,7 @@ _VIEWER_CSS = """
   font-size: 11px;
   line-height: 1.3;
   color: #cfd8dc;
-  background: rgba(14, 17, 23, 0.78);
+  background: rgba(14, 17, 23, 0.80);
   border: 1px solid rgba(255, 255, 255, 0.12);
   pointer-events: none;
 }
@@ -318,8 +452,15 @@ function buildFocusSelection(data, includeAllSecondShell) {
     for (const s of data.second_shell_sites) {
       if (!resi.includes(s.pdb_res)) resi.push(s.pdb_res);
     }
-  } else if (data.focused && !resi.includes(data.focused.pdb_res)) {
-    resi.push(data.focused.pdb_res);
+  } else {
+    if (data.focused && !resi.includes(data.focused.pdb_res)) {
+      resi.push(data.focused.pdb_res);
+    }
+    if (data.compared) {
+      for (const c of data.compared) {
+        if (!resi.includes(c.pdb_res)) resi.push(c.pdb_res);
+      }
+    }
   }
   if (data.protein === "ctxm14" && data.ligand) {
     return {
@@ -332,6 +473,43 @@ function buildFocusSelection(data, includeAllSecondShell) {
   return { chain: data.chain_id, resi };
 }
 
+function showHoverCard(hoverEl, site) {
+  if (!hoverEl) return;
+  hoverEl.textContent = "";
+  const title = document.createElement("div");
+  title.className = "fp-mol-hover-title";
+  const star = site.has_true_rescue ? " ★ True Rescue" : "";
+  title.textContent = `${site.wt_b}${site.pos_b} (Best #${site.best_rank})${star}`;
+
+  const muts = document.createElement("div");
+  muts.className = "fp-mol-hover-meta";
+  const mutPreview = site.top_muts.slice(0, 4).join(", ") + (site.top_muts.length > 4 ? ", …" : "");
+  muts.textContent = `Top-K muts: ${mutPreview}`;
+
+  const metrics = document.createElement("div");
+  metrics.className = "fp-mol-hover-meta";
+  const sign = site.best_pred_delta_epi >= 0 ? "+" : "";
+  metrics.textContent = `Best Δ̂_epi: ${sign}${site.best_pred_delta_epi.toFixed(3)} • Cβ–Cβ: ${site.cb_dist.toFixed(2)} Å`;
+
+  hoverEl.appendChild(title);
+  hoverEl.appendChild(muts);
+  hoverEl.appendChild(metrics);
+
+  if (site.substrate_class) {
+    const sub = document.createElement("div");
+    sub.className = "fp-mol-hover-meta";
+    sub.textContent = `Substrate class: ${site.substrate_class}`;
+    hoverEl.appendChild(sub);
+  }
+  hoverEl.hidden = false;
+}
+
+function hideHoverCard(hoverEl) {
+  if (hoverEl) {
+    hoverEl.hidden = true;
+  }
+}
+
 function applyScene(state, data) {
   const viewer = state.viewer;
   if (!viewer || !data) return;
@@ -342,18 +520,37 @@ function applyScene(state, data) {
     viewer.setBackgroundColor("0x0e1117");
     viewer.addModel(data.pdb_text, "pdb");
     state.loadedPdbKey = data.pdb_key;
+    state.surfaceActive = false;
   } else {
     viewer.removeAllLabels();
     viewer.removeAllShapes();
     viewer.setClickable({}, false);
+    viewer.setHoverable({}, false);
   }
+  hideHoverCard(state.hoverEl);
 
   // Base ribbon style
   viewer.setStyle({}, {});
   viewer.setStyle(
     { chain: data.chain_id, hetflag: false },
-    { cartoon: { color: "#90A4AE", opacity: 0.86 } }
+    { cartoon: { color: "#90A4AE", opacity: 0.85 } }
   );
+
+  // Optional full 1st/2nd shell architecture overlay
+  if (data.show_all_shells) {
+    if (data.all_first_shell_pdb && data.all_first_shell_pdb.length > 0) {
+      viewer.addStyle(
+        { chain: data.chain_id, resi: data.all_first_shell_pdb },
+        { line: { color: "#EF9A9A", linewidth: 1.8 } }
+      );
+    }
+    if (data.all_second_shell_pdb && data.all_second_shell_pdb.length > 0) {
+      viewer.addStyle(
+        { chain: data.chain_id, resi: data.all_second_shell_pdb },
+        { line: { color: "#80CBC4", linewidth: 1.8 } }
+      );
+    }
+  }
 
   // Structural & bound-ligand context
   if (data.protein === "ctxm14") {
@@ -407,11 +604,12 @@ function applyScene(state, data) {
     );
   }
 
+  const [ax, ay, az] = data.first_shell.xyz;
+
   // Render all Top-K 2nd-shell positions simultaneously
   for (const site of data.second_shell_sites) {
-    const isFocused = site.is_focused;
-    if (!isFocused) {
-      const siteColor = site.has_true_rescue ? "#81C784" : "#4DB6AC";
+    if (!site.is_focused && !site.is_compared) {
+      const siteColor = site.display_color || "#4DB6AC";
       viewer.addStyle(
         { chain: data.chain_id, resi: site.pdb_res },
         {
@@ -419,6 +617,15 @@ function applyScene(state, data) {
           sphere: { color: siteColor, scale: 0.24 },
         }
       );
+      if (data.show_all_distances && site.xyz) {
+        viewer.addCylinder({
+          start: { x: ax, y: ay, z: az },
+          end: { x: site.xyz[0], y: site.xyz[1], z: site.xyz[2] },
+          radius: 0.045,
+          dashed: true,
+          color: "#78909C",
+        });
+      }
       if (data.show_all_labels && site.xyz) {
         viewer.addLabel(site.short_label, {
           position: { x: site.xyz[0], y: site.xyz[1], z: site.xyz[2] },
@@ -430,25 +637,71 @@ function applyScene(state, data) {
       }
     }
 
-    // Allow clicking any displayed 2nd-shell residue to focus it in place
+    // Click and hover interactivity on all displayed 2nd-shell sites
     viewer.setClickable({ chain: data.chain_id, resi: site.pdb_res }, true, () => {
       if (typeof state.setTriggerValue === "function") {
         state.setTriggerValue("clicked_pos_b", site.pos_b);
       }
     });
+    viewer.setHoverable(
+      { chain: data.chain_id, resi: site.pdb_res },
+      true,
+      () => showHoverCard(state.hoverEl, site),
+      () => hideHoverCard(state.hoverEl)
+    );
   }
 
-  // Focused 2nd-shell candidate: vivid bright green + dashed Cb-Cb cylinder + distance label
+  // Multi-selected comparison candidates: vivid gold + gold dashed Cb-Cb cylinder
+  if (data.compared && data.compared.length > 0) {
+    for (const c of data.compared) {
+      const [cx, cy, cz] = c.xyz;
+      viewer.addStyle(
+        { chain: data.chain_id, resi: c.pdb_res },
+        {
+          stick: { color: "#FFD54F", radius: 0.26 },
+          sphere: { color: "#FFD54F", scale: 0.30 },
+        }
+      );
+      viewer.addCylinder({
+        start: { x: ax, y: ay, z: az },
+        end: { x: cx, y: cy, z: cz },
+        radius: 0.075,
+        dashed: true,
+        color: "#FFD54F",
+      });
+      const star = c.exp_is_rescue ? " ★" : "";
+      viewer.addLabel(`#${c.rank} Compare: ${c.label}${star}`, {
+        position: { x: cx, y: cy, z: cz },
+        backgroundColor: "#F59E0B",
+        fontColor: "#0e1117",
+        fontSize: 11.5,
+        backgroundOpacity: 0.94,
+      });
+      viewer.addLabel(`${c.cb_dist.toFixed(2)} Å`, {
+        position: { x: (ax + cx) / 2, y: (ay + cy) / 2, z: (az + cz) / 2 },
+        backgroundColor: "#422006",
+        fontColor: "#FEF08A",
+        fontSize: 10.5,
+        backgroundOpacity: 0.9,
+      });
+    }
+  }
+
+  // Focused 2nd-shell candidate: vivid green (or mode color) + white dashed Cb-Cb cylinder
   if (data.focused) {
     const f = data.focused;
+    const focusedSite = data.second_shell_sites.find((s) => s.pos_b === f.pos_b);
+    const focusColor =
+      data.color_mode === "rank"
+        ? "#00E676"
+        : (focusedSite && focusedSite.display_color) || "#00E676";
     viewer.addStyle(
       { chain: data.chain_id, resi: f.pdb_res },
       {
-        stick: { color: "#00E676", radius: 0.29 },
-        sphere: { color: "#00E676", scale: 0.33 },
+        stick: { color: focusColor, radius: 0.30 },
+        sphere: { color: focusColor, scale: 0.34 },
       }
     );
-    const [ax, ay, az] = data.first_shell.xyz;
     const [bx, by, bz] = f.xyz;
     viewer.addCylinder({
       start: { x: ax, y: ay, z: az },
@@ -475,12 +728,11 @@ function applyScene(state, data) {
   }
 
   // Deleterious 1st-shell mutation: bold red
-  const [ax, ay, az] = data.first_shell.xyz;
   viewer.addStyle(
     { chain: data.chain_id, resi: data.first_shell.pdb_res },
     {
-      stick: { color: "#FF3B30", radius: 0.29 },
-      sphere: { color: "#FF3B30", scale: 0.33 },
+      stick: { color: "#FF3B30", radius: 0.30 },
+      sphere: { color: "#FF3B30", scale: 0.34 },
     }
   );
   viewer.addLabel(`1st-shell: ${data.first_shell.label}`, {
@@ -491,7 +743,29 @@ function applyScene(state, data) {
     backgroundOpacity: 0.94,
   });
 
-  // Camera handling: initial load frames all sites; explicit Recenter animates; otherwise keep camera!
+  // Translucent pocket surface toggled lazily (only rebuilt when toggled or PDB changes)
+  const wantSurface = Boolean(data.show_surface);
+  if (wantSurface !== state.surfaceActive) {
+    viewer.removeAllSurfaces();
+    if (wantSurface && window.$3Dmol) {
+      const pocketResi = [
+        data.first_shell.pdb_res,
+        ...data.second_shell_sites.map((s) => s.pdb_res),
+        ...(data.catalytic_pdb_resi || []),
+      ];
+      viewer.addSurface(
+        window.$3Dmol.SurfaceType.VDW,
+        { opacity: 0.22, color: "#B0BEC5" },
+        { chain: data.chain_id, resi: pocketResi }
+      );
+    }
+    state.surfaceActive = wantSurface;
+  }
+
+  // Gentle auto-spin toggle
+  viewer.spin(data.spin_enabled ? "y" : false, 0.35);
+
+  // Camera: initial PDB load frames all sites; explicit Recenter animates; otherwise keep camera!
   if (pdbChanged) {
     viewer.zoomTo(buildFocusSelection(data, true));
     viewer.zoom(0.80);
@@ -504,10 +778,11 @@ function applyScene(state, data) {
   viewer.render();
 
   const nSites = data.second_shell_sites ? data.second_shell_sites.length : 0;
-  const siteWord = nSites === 1 ? "site" : "sites";
+  const nCmp = data.compared ? data.compared.length : 0;
+  const cmpNote = nCmp > 0 ? ` • +${nCmp} compared` : "";
   if (state.statusEl) {
     state.statusEl.classList.remove("fp-error");
-    state.statusEl.textContent = `${data.pdb_name} • ${nSites} 2nd-shell ${siteWord} shown • click a residue to focus`;
+    state.statusEl.textContent = `${data.pdb_name} • ${nSites} 2nd-shell site${nSites === 1 ? "" : "s"}${cmpNote} • hover or click residue`;
   }
 }
 
@@ -515,6 +790,7 @@ export default function (component) {
   const { data, parentElement, setTriggerValue } = component;
   const canvasEl = parentElement.querySelector(".fp-mol-canvas");
   const statusEl = parentElement.querySelector(".fp-mol-status");
+  const hoverEl = parentElement.querySelector(".fp-mol-hover-card");
   if (!canvasEl) return;
 
   let state = INSTANCES.get(parentElement);
@@ -523,9 +799,11 @@ export default function (component) {
       viewer: null,
       loadedPdbKey: null,
       lastRecenterSeq: null,
+      surfaceActive: false,
       pendingData: data,
       setTriggerValue,
       statusEl,
+      hoverEl,
       disposed: false,
       resizeObserver: null,
     };
@@ -559,6 +837,7 @@ export default function (component) {
     state.pendingData = data;
     state.setTriggerValue = setTriggerValue;
     state.statusEl = statusEl;
+    state.hoverEl = hoverEl;
     if (state.viewer) {
       applyScene(state, data);
     }
@@ -573,6 +852,7 @@ export default function (component) {
     }
     if (current.viewer) {
       try {
+        current.viewer.spin(false);
         current.viewer.clear();
       } catch (_err) {
         // Ignore WebGL cleanup errors on unmount

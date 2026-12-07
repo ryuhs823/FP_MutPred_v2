@@ -1,10 +1,11 @@
-"""Interactive 1-Page Streamlit Demo: First-to-Second Shell Compensatory Rescue Recommender.
+"""Interactive Streamlit Demo (v2): First-to-Second Shell Compensatory Rescue Recommender.
 
-Wired strictly to saved checkpoints in ``results/checkpoints/`` and disk-cached
-frozen ESM-2 + 3D PDB geometry features in ``data/cache/``.
+Wired strictly to saved checkpoints in ``results/checkpoints/``, disk-cached
+frozen ESM-2 + 3D PDB geometry features in ``data/cache/``, and benchmark
+result tables in ``results/tables/``.
 
 Launch locally with:
-    streamlit run app/demo.py
+    .venv/bin/streamlit run app/demo.py
 """
 
 from __future__ import annotations
@@ -12,12 +13,13 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 import lightgbm as _lgb  # noqa: F401 - must be imported before torch on macOS (libomp)
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
@@ -32,12 +34,21 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from app.charts import (
+    MODEL_LABELS,
+    SPLIT_LABELS,
+    build_ablation_bar_option,
+    build_benchmark_bar_option,
+    build_ctxm14_substrate_echarts,
+    build_model_comparison_option,
+    build_position_aa_profile_option,
+    build_topk_curve_option,
+)
 from app.mol3d_viewer import (
     build_viewer_payload,
     load_pdb_structure_cache,
     render_persistent_mol3d_viewer,
 )
-
 from src.data_utils import (
     CTXM14_CATALYTIC_POSITIONS,
     TAU_DEL,
@@ -51,6 +62,7 @@ RAW_DIR = PROJECT_ROOT / "data" / "raw"
 PROCESSED_DIR = PROJECT_ROOT / "data" / "processed"
 CACHE_DIR = PROJECT_ROOT / "data" / "cache"
 CHECKPOINTS_DIR = PROJECT_ROOT / "results" / "checkpoints"
+TABLES_DIR = PROJECT_ROOT / "results" / "tables"
 
 DATASET_DISPLAY: Dict[str, str] = {
     "ctxm14_amp": "CTX-M-14 β-Lactamase (Ampicillin)",
@@ -64,7 +76,6 @@ MODEL_DISPLAY: Dict[str, str] = {
     "lightgbm": "LightGBM Tabular Baseline (AA + Physicochem + 3D)",
 }
 
-# Biologically informative default deleterious 1st-shell mutations per dataset
 DEFAULT_MUTATION_PREFERENCE: Dict[str, Tuple[int, str]] = {
     "ctxm14_amp": (105, "W"),  # Y105W: showcases N106Y (Amp-only) vs N106Q (Ctx-only) rewiring
     "ctxm14_ctx": (105, "W"),
@@ -72,10 +83,38 @@ DEFAULT_MUTATION_PREFERENCE: Dict[str, Tuple[int, str]] = {
     "gb1": (39, "A"),          # Interface core 1st-shell mutant
 }
 
+CTXM14_LIGAND_VIEWER_CFG: Dict[str, Dict[str, object]] = {
+    "ctxm14_amp": {
+        "pdb_file": "7K2Y.pdb",
+        "ligand_resn": "AIX",
+        "ligand_label": "Ampicillin (AIX)",
+        "ligand_color": "#00E5FF",
+        "label_fg": "#0e1117",
+    },
+    "ctxm14_ctx": {
+        "pdb_file": "4PM5.pdb",
+        "ligand_resn": "CE3",
+        "ligand_label": "Cefotaxime (CE3)",
+        "ligand_color": "#FF2EF5",
+        "label_fg": "white",
+    },
+}
 
-@st.cache_data(show_spinner=False)
+
+@st.cache_data(max_entries=16, show_spinner=False)
 def load_dataset(dataset_key: str) -> pd.DataFrame:
     return pd.read_csv(PROCESSED_DIR / f"{dataset_key}.csv")
+
+
+@st.cache_data(max_entries=8, show_spinner=False)
+def load_benchmark_tables() -> Dict[str, pd.DataFrame]:
+    """Load exported benchmark, ablation, LOPO, and Top-K curve tables."""
+    return {
+        "benchmark": pd.read_csv(TABLES_DIR / "benchmark_metrics.csv"),
+        "ablation": pd.read_csv(TABLES_DIR / "ablation_metrics.csv"),
+        "lopo": pd.read_csv(TABLES_DIR / "lopo_metrics.csv"),
+        "topk": pd.read_csv(TABLES_DIR / "topk_curves.csv"),
+    }
 
 
 @st.cache_resource(show_spinner=False)
@@ -178,6 +217,73 @@ def rank_second_shell_rescues(
     return out
 
 
+@st.cache_data(max_entries=256, show_spinner=False)
+def cached_rank_second_shell_rescues(
+    dataset_key: str,
+    model_key: str,
+    pos_a: int,
+    mut_a: str,
+) -> pd.DataFrame:
+    """Cache 2nd-shell rescue predictions so fragment interactions never rerun inference."""
+    df = load_dataset(dataset_key)
+    store = load_feature_store()
+    model = load_checkpoint(dataset_key, model_key)
+    return rank_second_shell_rescues(df, store, model, pos_a=pos_a, mut_a=mut_a)
+
+
+@st.cache_data(max_entries=256, show_spinner=False)
+def cached_model_agreement(
+    dataset_key: str,
+    pos_a: int,
+    mut_a: str,
+) -> pd.DataFrame:
+    """Compare PyTorch, LightGBM, and Additive rankings side by side for the same 1st-shell mutant."""
+    r_pt = cached_rank_second_shell_rescues(dataset_key, "pytorch_seq_plus_3d", pos_a, mut_a)
+    r_lgb = cached_rank_second_shell_rescues(dataset_key, "lightgbm", pos_a, mut_a)
+    if r_pt.empty or r_lgb.empty:
+        return pd.DataFrame()
+
+    add_order = r_pt.sort_values("y_add", ascending=False, kind="mergesort").reset_index(drop=True)
+    add_rank_map = {
+        (int(r["pos_b"]), str(r["mut_b"])): idx + 1 for idx, r in add_order.iterrows()
+    }
+
+    merged = r_pt[
+        [
+            "pos_b",
+            "mut_b",
+            "rescue_mut",
+            "rank",
+            "pred_y_ab",
+            "pred_delta_epi",
+            "y_add",
+            "exp_y_ab",
+            "exp_delta_epi",
+            "exp_is_rescue",
+        ]
+    ].rename(
+        columns={
+            "rank": "pytorch_rank",
+            "pred_y_ab": "pytorch_y_ab",
+            "pred_delta_epi": "pytorch_delta_epi",
+        }
+    ).merge(
+        r_lgb[["pos_b", "mut_b", "rank", "pred_y_ab", "pred_delta_epi"]].rename(
+            columns={
+                "rank": "lightgbm_rank",
+                "pred_y_ab": "lightgbm_y_ab",
+                "pred_delta_epi": "lightgbm_delta_epi",
+            }
+        ),
+        on=["pos_b", "mut_b"],
+    )
+    merged["additive_rank"] = [
+        add_rank_map[(int(pb), str(mb))] for pb, mb in zip(merged["pos_b"], merged["mut_b"])
+    ]
+    merged["pytorch_gain_vs_add"] = merged["additive_rank"] - merged["pytorch_rank"]
+    return merged.sort_values("pytorch_rank", kind="mergesort").reset_index(drop=True)
+
+
 def build_ctxm14_substrate_comparison(
     pos_a: int,
     mut_a: str,
@@ -229,39 +335,6 @@ def build_ctxm14_substrate_comparison(
     return merged
 
 
-# Substrate-specific holo crystal structures for the interactive 3D structure viewer
-CTXM14_LIGAND_VIEWER_CFG: Dict[str, Dict[str, object]] = {
-    "ctxm14_amp": {
-        "pdb_file": "7K2Y.pdb",
-        "ligand_resn": "AIX",
-        "ligand_label": "Ampicillin (AIX)",
-        "ligand_color": "#00E5FF",  # Bold cyan
-        "label_fg": "#0e1117",
-    },
-    "ctxm14_ctx": {
-        "pdb_file": "4PM5.pdb",
-        "ligand_resn": "CE3",
-        "ligand_label": "Cefotaxime (CE3)",
-        "ligand_color": "#FF2EF5",  # Bold magenta
-        "label_fg": "white",
-    },
-}
-
-
-@st.cache_data(max_entries=256, show_spinner=False)
-def cached_rank_second_shell_rescues(
-    dataset_key: str,
-    model_key: str,
-    pos_a: int,
-    mut_a: str,
-) -> pd.DataFrame:
-    """Cache 2nd-shell rescue predictions so fragment interactions never rerun inference."""
-    df = load_dataset(dataset_key)
-    store = load_feature_store()
-    model = load_checkpoint(dataset_key, model_key)
-    return rank_second_shell_rescues(df, store, model, pos_a=pos_a, mut_a=mut_a)
-
-
 @st.cache_data(max_entries=128, show_spinner=False)
 def cached_ctxm14_substrate_comparison(
     pos_a: int,
@@ -271,6 +344,21 @@ def cached_ctxm14_substrate_comparison(
     """Cache Ampicillin vs. Cefotaxime comparison predictions."""
     store = load_feature_store()
     return build_ctxm14_substrate_comparison(pos_a=pos_a, mut_a=mut_a, store=store, model_key=model_key)
+
+
+@st.cache_data(max_entries=16, show_spinner=False)
+def get_dataset_shell_positions(dataset_key: str) -> Tuple[List[int], List[int]]:
+    """Return sorted unique 1st-shell and 2nd-shell DMS positions for optional 3D shell overlay."""
+    df = load_dataset(dataset_key)
+    first_pos = sorted(
+        set(df.loc[df["shell_a"] == "1st", "pos_a"].astype(int).tolist())
+        | set(df.loc[df["shell_b"] == "1st", "pos_b"].astype(int).tolist())
+    )
+    second_pos = sorted(
+        set(df.loc[df["shell_a"] == "2nd", "pos_a"].astype(int).tolist())
+        | set(df.loc[df["shell_b"] == "2nd", "pos_b"].astype(int).tolist())
+    )
+    return first_pos, second_pos
 
 
 def _get_cb_or_ca_xyz(pdb_path: Path, chain_id: str, pdb_resnum: int) -> Tuple[float, float, float]:
@@ -311,12 +399,7 @@ def build_py3dmol_html(
     width: int = 620,
     height: int = 440,
 ) -> str:
-    """Build an interactive dark-themed py3Dmol viewer.
-
-    Highlights the deleterious 1st-shell mutation in red, the predicted 2nd-shell rescue
-    in green, and—for CTX-M-14—the bound antibiotic molecule (Ampicillin in 7K2Y.pdb in
-    cyan; Cefotaxime in 4PM5.pdb in magenta) as bold ball-and-stick inside the active site.
-    """
+    """Standalone py3Dmol HTML export helper (retained for backward compatibility)."""
     protein = DATASET_TO_PROTEIN[dataset_key]
     meta = load_protein_meta()[protein]
     pdb_path = get_viewer_pdb_path(dataset_key)
@@ -330,21 +413,15 @@ def build_py3dmol_html(
     view = py3Dmol.view(width=width, height=height)
     view.addModel(pdb_text, "pdb")
     view.setBackgroundColor("0x0e1117")
-
-    # Hide crystallographic waters/ions by default; render protein ribbon in slate silver
     view.setStyle({}, {})
     view.setStyle(
         {"chain": chain_id, "hetflag": False},
         {"cartoon": {"color": "#90A4AE", "opacity": 0.86}},
     )
 
-    # Structural & bound-ligand context
     if protein == "ctxm14":
         cat_resi = [int(dms_to_pdb[p]) for p in CTXM14_CATALYTIC_POSITIONS]
-        view.addStyle(
-            {"chain": chain_id, "resi": cat_resi},
-            {"stick": {"color": "#FFB74D", "radius": 0.14}},
-        )
+        view.addStyle({"chain": chain_id, "resi": cat_resi}, {"stick": {"color": "#FFB74D", "radius": 0.14}})
         lig_cfg = CTXM14_LIGAND_VIEWER_CFG[dataset_key]
         lig_resn = str(lig_cfg["ligand_resn"])
         lig_color = str(lig_cfg["ligand_color"])
@@ -352,10 +429,7 @@ def build_py3dmol_html(
         label_fg = str(lig_cfg["label_fg"])
         view.setStyle(
             {"chain": chain_id, "resn": lig_resn},
-            {
-                "stick": {"color": lig_color, "radius": 0.26},
-                "sphere": {"color": lig_color, "scale": 0.34},
-            },
+            {"stick": {"color": lig_color, "radius": 0.26}, "sphere": {"color": lig_color, "scale": 0.34}},
         )
         lig_xyz = _get_ligand_centroid_xyz(pdb_path, chain_id, lig_resn)
         if lig_xyz is not None:
@@ -372,23 +446,8 @@ def build_py3dmol_html(
     elif protein == "trpb":
         view.setStyle(
             {"chain": chain_id, "resn": "PLP"},
-            {
-                "stick": {"color": "#FFB300", "radius": 0.24},
-                "sphere": {"color": "#FFB300", "scale": 0.30},
-            },
+            {"stick": {"color": "#FFB300", "radius": 0.24}, "sphere": {"color": "#FFB300", "scale": 0.30}},
         )
-        plp_xyz = _get_ligand_centroid_xyz(pdb_path, chain_id, "PLP")
-        if plp_xyz is not None:
-            view.addLabel(
-                "PLP Cofactor",
-                {
-                    "position": {"x": plp_xyz[0], "y": plp_xyz[1], "z": plp_xyz[2]},
-                    "backgroundColor": "#FFB300",
-                    "fontColor": "#0e1117",
-                    "fontSize": 11,
-                    "backgroundOpacity": 0.9,
-                },
-            )
     elif protein == "gb1":
         partner_chain = meta["partner_chain_id"]
         view.setStyle(
@@ -396,22 +455,16 @@ def build_py3dmol_html(
             {"cartoon": {"color": "#64B5F6", "opacity": 0.55}},
         )
 
-    # Highlight deleterious 1st-shell mutation in bold RED
     view.addStyle(
         {"chain": chain_id, "resi": pdb_res_a},
         {"stick": {"color": "#FF3B30", "radius": 0.28}, "sphere": {"color": "#FF3B30", "scale": 0.32}},
     )
-    # Highlight top predicted 2nd-shell rescue partner in bold GREEN
     view.addStyle(
         {"chain": chain_id, "resi": pdb_res_b},
         {"stick": {"color": "#00E676", "radius": 0.28}, "sphere": {"color": "#00E676", "scale": 0.32}},
     )
-
-    # 3D dashed cylinder & high-contrast labels between Cb/Ca atoms
     xyz_a = _get_cb_or_ca_xyz(pdb_path, chain_id, pdb_res_a)
     xyz_b = _get_cb_or_ca_xyz(pdb_path, chain_id, pdb_res_b)
-    mid = tuple((a + b) / 2.0 for a, b in zip(xyz_a, xyz_b))
-
     view.addCylinder(
         {
             "start": {"x": xyz_a[0], "y": xyz_a[1], "z": xyz_a[2]},
@@ -421,117 +474,20 @@ def build_py3dmol_html(
             "color": "#ECEFF1",
         }
     )
-    view.addLabel(
-        f"1st-shell: {wt_a}{pos_a}{mut_a}",
-        {
-            "position": {"x": xyz_a[0], "y": xyz_a[1], "z": xyz_a[2]},
-            "backgroundColor": "#D62728",
-            "fontColor": "white",
-            "fontSize": 12,
-            "backgroundOpacity": 0.92,
-        },
-    )
-    view.addLabel(
-        f"2nd-shell: {wt_b}{pos_b}{mut_b}",
-        {
-            "position": {"x": xyz_b[0], "y": xyz_b[1], "z": xyz_b[2]},
-            "backgroundColor": "#009E73",
-            "fontColor": "white",
-            "fontSize": 12,
-            "backgroundOpacity": 0.92,
-        },
-    )
-    view.addLabel(
-        f"{cb_dist:.2f} Å",
-        {
-            "position": {"x": mid[0], "y": mid[1], "z": mid[2]},
-            "backgroundColor": "#263238",
-            "fontColor": "#ECEFF1",
-            "fontSize": 11,
-            "backgroundOpacity": 0.9,
-        },
-    )
-
-    if protein == "ctxm14":
-        lig_resn = str(CTXM14_LIGAND_VIEWER_CFG[dataset_key]["ligand_resn"])
-        view.zoomTo({"or": [{"chain": chain_id, "resi": [pdb_res_a, pdb_res_b]}, {"chain": chain_id, "resn": lig_resn}]})
-        view.zoom(0.80)
-    else:
-        view.zoomTo({"chain": chain_id, "resi": [pdb_res_a, pdb_res_b]})
-        view.zoom(0.75)
+    view.zoomTo({"chain": chain_id, "resi": [pdb_res_a, pdb_res_b]})
     return view._make_html()
 
 
-def plot_substrate_shift_chart(comp_df: pd.DataFrame, mut_label: str) -> plt.Figure:
-    """Create a crisp side-by-side Amp vs Ctx predicted & experimental delta_epi scatter plot."""
-    fig, axes = plt.subplots(1, 2, figsize=(10.4, 4.1))
-    palette = {
-        "Shared (Amp + Ctx)": ("#009E73", "D", 55),
-        "Amp-only": ("#0072B2", "o", 45),
-        "Ctx-only": ("#D55E00", "^", 50),
-        "Non-rescue": ("#B0BEC5", "o", 22),
-    }
-
-    for ax, (x_col, y_col, title) in zip(
-        axes,
-        [
-            ("pred_delta_epi_amp", "pred_delta_epi_ctx", f"Predicted Δ_epi Shift ({mut_label})"),
-            ("exp_delta_epi_amp", "exp_delta_epi_ctx", f"Experimental Δ_epi Shift ({mut_label})"),
-        ],
-    ):
-        for cls_name in ["Non-rescue", "Amp-only", "Ctx-only", "Shared (Amp + Ctx)"]:
-            sub = comp_df[comp_df["rescue_class"] == cls_name]
-            if sub.empty:
-                continue
-            color, marker, size = palette[cls_name]
-            ax.scatter(
-                sub[x_col],
-                sub[y_col],
-                c=color,
-                marker=marker,
-                s=size,
-                alpha=0.88 if cls_name != "Non-rescue" else 0.5,
-                edgecolors="white" if cls_name != "Shared (Amp + Ctx)" else "black",
-                linewidth=0.5,
-                label=f"{cls_name} (n={len(sub)})",
-                zorder=5 if cls_name != "Non-rescue" else 2,
-            )
-
-        # Label top Amp-only and Ctx-only points if present
-        for cls_name, color in [("Amp-only", "#005587"), ("Ctx-only", "#A84300")]:
-            sub = comp_df[comp_df["rescue_class"] == cls_name]
-            if not sub.empty:
-                sort_col = (
-                    "exp_epi_shift_ctx_minus_amp" if cls_name == "Ctx-only" else "exp_epi_shift_ctx_minus_amp"
-                )
-                top = sub.sort_values(sort_col, ascending=(cls_name == "Amp-only")).iloc[0]
-                ax.annotate(
-                    top["rescue_mut"],
-                    xy=(top[x_col], top[y_col]),
-                    xytext=(6, 6),
-                    textcoords="offset points",
-                    fontsize=8.2,
-                    fontweight="bold",
-                    color=color,
-                )
-
-        lo = min(comp_df[x_col].min(), comp_df[y_col].min()) - 0.25
-        hi = max(comp_df[x_col].max(), comp_df[y_col].max()) + 0.25
-        ax.plot([lo, hi], [lo, hi], "--", color="#555555", lw=1.0)
-        ax.axhline(0.0, color="#999999", lw=0.6, ls=":")
-        ax.axvline(0.0, color="#999999", lw=0.6, ls=":")
-        ax.set_xlim(lo, hi)
-        ax.set_ylim(lo, hi)
-        ax.set_xlabel(r"Ampicillin $\Delta_{\mathrm{epi}}$")
-        ax.set_ylabel(r"Cefotaxime $\Delta_{\mathrm{epi}}$")
-        ax.set_title(title, fontsize=10.5, fontweight="bold")
-        ax.grid(alpha=0.25, linestyle="--")
-        ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
-
-    axes[0].legend(fontsize=7.8, loc="lower right")
-    fig.tight_layout()
-    return fig
+def _build_substrate_class_by_pos(comp_df: pd.DataFrame) -> Dict[int, str]:
+    """Summarize strongest substrate rescue class per 2nd-shell position for 3D coloring."""
+    priority = {"Shared (Amp + Ctx)": 3, "Ctx-only": 2, "Amp-only": 1, "Non-rescue": 0}
+    out: Dict[int, str] = {}
+    if comp_df.empty:
+        return out
+    for pb, grp in comp_df.groupby("pos_b"):
+        best_cls = max(grp["rescue_class"].astype(str).tolist(), key=lambda c: priority.get(c, 0))
+        out[int(pb)] = best_cls
+    return out
 
 
 @st.fragment
@@ -543,22 +499,28 @@ def render_candidates_and_viewer(
     wt_a: str,
     mut_a: str,
     mut_a_label: str,
+    ranked_df: pd.DataFrame,
     top_df: pd.DataFrame,
     top_k: int,
+    substrate_class_by_pos: Optional[Dict[int, str]] = None,
 ) -> None:
-    """Interactive ranked table and persistent multi-residue 3D viewer isolated in a fragment."""
+    """Interactive candidate table, persistent multi-residue 3D viewer, and per-site analytics."""
+    protein = DATASET_TO_PROTEIN[dataset_key]
     ctx_key = (dataset_key, model_key, int(pos_a), str(mut_a), int(top_k))
     st.session_state.setdefault("recenter_seq", 0)
     st.session_state.setdefault("focused_cand_idx", 0)
     st.session_state.setdefault("focus_cand_select", 0)
+    st.session_state.setdefault("compared_cand_indices", [])
     st.session_state.setdefault("prev_table_rows", [])
 
     if st.session_state.get("viewer_ctx_key") != ctx_key:
         st.session_state["viewer_ctx_key"] = ctx_key
         st.session_state["focused_cand_idx"] = 0
         st.session_state["focus_cand_select"] = 0
+        st.session_state["compared_cand_indices"] = []
         st.session_state["prev_table_rows"] = []
 
+    top_df = top_df.reset_index(drop=True)
     pos_b_to_best_idx: Dict[int, int] = {}
     for row_idx, row in top_df.iterrows():
         pb = int(row["pos_b"])
@@ -582,163 +544,621 @@ def render_candidates_and_viewer(
                 st.session_state["focused_cand_idx"] = best_idx
                 st.session_state["focus_cand_select"] = best_idx
 
-    col_table, col_3d = st.columns([1.25, 1.0])
+    col_table, col_3d = st.columns([1.22, 1.0])
 
     with col_table:
-        st.subheader(f"Top-{top_k} predicted 2nd-shell rescue candidates for {mut_a_label}")
-        st.caption(
-            "Select any row to focus its residue and Cβ–Cβ distance in 3D without reloading the structure."
-        )
-        display_df = top_df[
+        with st.container(border=True):
+            hdr_left, hdr_right = st.columns([2.6, 1.0], vertical_alignment="center")
+            with hdr_left:
+                st.subheader(f"Top-{top_k} predicted 2nd-shell candidates for {mut_a_label}")
+            with hdr_right:
+                st.download_button(
+                    "Export CSV",
+                    data=top_df.to_csv(index=False).encode("utf-8"),
+                    file_name=f"{dataset_key}_{mut_a_label}_top{top_k}_rescues.csv",
+                    mime="text/csv",
+                    icon=":material/download:",
+                    width="stretch",
+                    key="download_candidates_csv",
+                )
+            st.caption(
+                "Select one row to focus in 3D, or select multiple rows to compare gold distance lines simultaneously."
+            )
+            display_df = top_df[
+                [
+                    "rank",
+                    "rescue_mut",
+                    "pred_delta_epi",
+                    "pred_y_ab",
+                    "y_add",
+                    "cb_dist_A",
+                    "dist_site_b_A",
+                    "exp_delta_epi",
+                    "exp_y_ab",
+                    "exp_is_rescue",
+                ]
+            ].rename(
+                columns={
+                    "rank": "Rank",
+                    "rescue_mut": "2nd-Shell Mut",
+                    "pred_delta_epi": "Pred Δ_epi",
+                    "pred_y_ab": "Pred ŷ_AB",
+                    "y_add": "Additive y",
+                    "cb_dist_A": "Cβ–Cβ (Å)",
+                    "dist_site_b_A": "Site Dist (Å)",
+                    "exp_delta_epi": "Exp Δ_epi",
+                    "exp_y_ab": "Exp y_AB",
+                    "exp_is_rescue": "True Rescue",
+                }
+            )
+            display_df["True Rescue"] = display_df["True Rescue"].map({1: "YES", 0: "no"})
+            table_event = st.dataframe(
+                display_df,
+                key="candidate_table",
+                on_select="rerun",
+                selection_mode="multi-row",
+                width="stretch",
+                hide_index=True,
+                alt=(
+                    f"Ranked top {top_k} predicted second-shell rescue candidates for "
+                    f"{mut_a_label} in {DATASET_DISPLAY[dataset_key]}"
+                ),
+                column_config={
+                    "Rank": st.column_config.NumberColumn("Rank", format="%d"),
+                    "Pred Δ_epi": st.column_config.NumberColumn("Pred Δ_epi", format="%+.3f"),
+                    "Pred ŷ_AB": st.column_config.NumberColumn("Pred ŷ_AB", format="%+.3f"),
+                    "Additive y": st.column_config.NumberColumn("Additive y", format="%+.3f"),
+                    "Cβ–Cβ (Å)": st.column_config.NumberColumn("Cβ–Cβ (Å)", format="%.2f"),
+                    "Site Dist (Å)": st.column_config.NumberColumn("Site Dist (Å)", format="%.2f"),
+                    "Exp Δ_epi": st.column_config.NumberColumn("Exp Δ_epi", format="%+.3f"),
+                    "Exp y_AB": st.column_config.NumberColumn("Exp y_AB", format="%+.3f"),
+                },
+            )
+
+            selected_rows = [int(i) for i in table_event.selection.rows if 0 <= int(i) < len(top_df)]
+            prev_rows = st.session_state.get("prev_table_rows", [])
+            if selected_rows != prev_rows:
+                st.session_state["prev_table_rows"] = selected_rows
+                if selected_rows:
+                    st.session_state["focused_cand_idx"] = selected_rows[0]
+                    st.session_state["focus_cand_select"] = selected_rows[0]
+                    st.session_state["compared_cand_indices"] = selected_rows[1:]
+                else:
+                    st.session_state["compared_cand_indices"] = []
+
+    with col_3d:
+        with st.container(border=True):
+            st.subheader("3D wild-type structure viewer")
+            ctrl_select, ctrl_recenter = st.columns([3.1, 1.0], vertical_alignment="bottom")
+            with ctrl_select:
+                cur_sel = max(0, min(int(st.session_state["focus_cand_select"]), len(top_df) - 1))
+                if st.session_state["focus_cand_select"] != cur_sel:
+                    st.session_state["focus_cand_select"] = cur_sel
+                st.selectbox(
+                    "Focused 2nd-shell candidate",
+                    options=list(range(len(top_df))),
+                    key="focus_cand_select",
+                    on_change=_on_focus_select_change,
+                    format_func=lambda i: (
+                        f"Rank #{int(top_df.iloc[i]['rank'])}: {top_df.iloc[i]['rescue_mut']} "
+                        f"(Cβ–Cβ {float(top_df.iloc[i]['cb_dist_A']):.2f} Å, "
+                        f"Δ̂_epi={float(top_df.iloc[i]['pred_delta_epi']):+.2f})"
+                    ),
+                )
+            with ctrl_recenter:
+                if st.button(
+                    "Recenter",
+                    key="recenter_view_btn",
+                    icon=":material/center_focus_strong:",
+                    width="stretch",
+                    help="Smoothly recenter the 3D camera on the active mutation pair",
+                ):
+                    st.session_state["recenter_seq"] = int(st.session_state["recenter_seq"]) + 1
+
+            color_options = ["rank", "epistasis", "substrate"] if protein == "ctxm14" else ["rank", "epistasis"]
+            color_labels = {"rank": "Rank", "epistasis": "Pred Δ_epi", "substrate": "Substrate"}
+            if (
+                "viewer_color_mode" in st.session_state
+                and st.session_state["viewer_color_mode"] not in color_options
+            ):
+                del st.session_state["viewer_color_mode"]
+
+            ctrl_color, ctrl_opts = st.columns([2.2, 1.0], vertical_alignment="bottom")
+            with ctrl_color:
+                color_mode = st.segmented_control(
+                    "Color 2nd-shell by",
+                    options=color_options,
+                    default="rank",
+                    format_func=lambda c: color_labels[c],
+                    key="viewer_color_mode",
+                )
+                if color_mode is None:
+                    color_mode = "rank"
+            with ctrl_opts:
+                with st.popover("Overlays", icon=":material/tune:", width="stretch"):
+                    show_all_labels = st.toggle(
+                        "Show all Top-K labels",
+                        value=True,
+                        key="show_all_labels",
+                    )
+                    show_all_distances = st.toggle(
+                        "Show all Top-K distance lines",
+                        value=False,
+                        key="show_all_distances",
+                    )
+                    show_surface = st.toggle(
+                        "Active-site pocket surface",
+                        value=False,
+                        key="show_surface",
+                    )
+                    show_all_shells = st.toggle(
+                        "Overlay all 1st & 2nd shells",
+                        value=False,
+                        key="show_all_shells",
+                    )
+                    spin_enabled = st.toggle(
+                        "Gentle auto-spin",
+                        value=False,
+                        key="spin_enabled",
+                    )
+
+            focused_idx = max(0, min(int(st.session_state["focused_cand_idx"]), len(top_df) - 1))
+            compared_indices = [
+                i for i in st.session_state.get("compared_cand_indices", []) if 0 <= i < len(top_df) and i != focused_idx
+            ]
+            insp = top_df.iloc[focused_idx]
+            meta = load_protein_meta()[protein]
+            pdb_path = get_viewer_pdb_path(dataset_key)
+            lig_cfg = CTXM14_LIGAND_VIEWER_CFG.get(dataset_key)
+            first_shells, second_shells = get_dataset_shell_positions(dataset_key)
+
+            payload = build_viewer_payload(
+                dataset_key=dataset_key,
+                top_df=top_df,
+                focused_idx=focused_idx,
+                pos_a=pos_a,
+                wt_a=wt_a,
+                mut_a=mut_a,
+                meta=meta,
+                pdb_path=pdb_path,
+                ligand_cfg=lig_cfg,
+                compared_indices=compared_indices,
+                color_mode=color_mode,
+                substrate_class_by_pos=substrate_class_by_pos,
+                all_first_shell_dms=first_shells,
+                all_second_shell_dms=second_shells,
+                show_all_labels=show_all_labels,
+                show_all_distances=show_all_distances,
+                show_surface=show_surface,
+                show_all_shells=show_all_shells,
+                spin_enabled=spin_enabled,
+                recenter_seq=int(st.session_state["recenter_seq"]),
+            )
+            render_persistent_mol3d_viewer(
+                payload,
+                key="mol3d_viewer",
+                on_clicked_pos_b_change=_on_3d_residue_click,
+            )
+
+            pdb_name = pdb_path.name
+            n_unique_sites = len(payload["second_shell_sites"])
+            mode_note = {
+                "rank": "**Bright green** = focused | **Gold** = multi-row compared | **Teal/mint** = other Top-K sites",
+                "epistasis": (
+                    f"**Color ramp (indigo → teal → emerald → gold)** = best Pred Δ_epi "
+                    f"({payload['epi_range'][0]:+.2f} to {payload['epi_range'][1]:+.2f})"
+                ),
+                "substrate": "**Green** = Shared (Amp + Ctx) | **Blue** = Amp-only | **Orange** = Ctx-only | **Slate** = Non-rescue",
+            }[payload["color_mode"]]
+            context_note = {
+                "ctxm14_amp": "**Cyan** = Ampicillin (`AIX`); amber sticks = catalytic quartet.",
+                "ctxm14_ctx": "**Magenta** = Cefotaxime (`CE3`); amber sticks = catalytic quartet.",
+                "trpb": "**Amber** = PLP cofactor.",
+                "gb1": "**Blue** ribbon = IgG-Fc partner chain (Chain A).",
+            }[dataset_key]
+            st.caption(
+                f"PDB `{pdb_name}` ({n_unique_sites} 2nd-shell site(s)) | **Red** = 1st-shell `{mut_a_label}` | "
+                f"{mode_note} (`★` = true rescue) | {context_note}"
+            )
+
+    # Fragment-synced Deep-Dive Analytics row (tracks focused 2nd-shell position immediately)
+    focused_pos_b = int(insp["pos_b"])
+    focused_wt_b = str(insp["wt_b"])
+    col_aa, col_cmp = st.columns(2)
+
+    with col_aa:
+        with st.container(border=True):
+            st.subheader(f"Amino-acid substitution profile at 2nd-shell site {focused_wt_b}{focused_pos_b}")
+            st.caption(
+                f"All tested mutations at {focused_wt_b}{focused_pos_b} paired with {mut_a_label}, sorted by predicted Δ_epi."
+            )
+            aa_opt, aa_df = build_position_aa_profile_option(ranked_df, pos_b=focused_pos_b)
+            st.echarts_chart(
+                aa_opt,
+                height=310,
+                key="aa_profile_chart",
+                alt=(
+                    f"Predicted versus experimental epistasis across amino-acid substitutions "
+                    f"at second-shell site {focused_wt_b}{focused_pos_b} paired with {mut_a_label}"
+                ),
+            )
+
+    with col_cmp:
+        with st.container(border=True):
+            st.subheader(f"Model agreement: PyTorch vs. LightGBM vs. Additive ({mut_a_label})")
+            cmp_all = cached_model_agreement(dataset_key, pos_a=pos_a, mut_a=mut_a)
+            if not cmp_all.empty:
+                cmp_top = cmp_all.head(min(10, top_k))
+                lifted = cmp_all[(cmp_all["exp_is_rescue"] == 1) & (cmp_all["pytorch_gain_vs_add"] > 0)]
+                st.caption(
+                    f"Top-{len(cmp_top)} predicted fitness comparison; learned epistasis lifts "
+                    f"{len(lifted)} true rescue(s) above the additive baseline rank."
+                )
+                st.echarts_chart(
+                    build_model_comparison_option(cmp_top),
+                    height=310,
+                    key="model_cmp_chart",
+                    alt=(
+                        f"Comparison of PyTorch, LightGBM, Additive, and experimental double-mutant fitness "
+                        f"for top {len(cmp_top)} second-shell candidates of {mut_a_label}"
+                    ),
+                )
+                exp_cmp = st.expander("Rank-delta table (PyTorch vs. LightGBM vs. Additive)", on_change="rerun")
+                if exp_cmp.open:
+                    with exp_cmp:
+                        cmp_disp = cmp_top[
+                            [
+                                "rescue_mut",
+                                "pytorch_rank",
+                                "lightgbm_rank",
+                                "additive_rank",
+                                "pytorch_gain_vs_add",
+                                "pytorch_delta_epi",
+                                "exp_is_rescue",
+                            ]
+                        ].rename(
+                            columns={
+                                "rescue_mut": "2nd-Shell Mut",
+                                "pytorch_rank": "PyTorch Rank",
+                                "lightgbm_rank": "LightGBM Rank",
+                                "additive_rank": "Additive Rank",
+                                "pytorch_gain_vs_add": "Rank Gain vs Add.",
+                                "pytorch_delta_epi": "PyTorch Δ_epi",
+                                "exp_is_rescue": "True Rescue",
+                            }
+                        )
+                        cmp_disp["True Rescue"] = cmp_disp["True Rescue"].map({1: "YES", 0: "no"})
+                        st.dataframe(
+                            cmp_disp,
+                            hide_index=True,
+                            width="stretch",
+                            alt=f"Rank comparison across PyTorch, LightGBM, and Additive models for {mut_a_label}",
+                            column_config={
+                                "PyTorch Rank": st.column_config.NumberColumn(format="%d"),
+                                "LightGBM Rank": st.column_config.NumberColumn(format="%d"),
+                                "Additive Rank": st.column_config.NumberColumn(format="%d"),
+                                "Rank Gain vs Add.": st.column_config.NumberColumn(format="%+d"),
+                                "PyTorch Δ_epi": st.column_config.NumberColumn(format="%+.3f"),
+                            },
+                        )
+
+
+def render_ctxm14_substrate_section(
+    *,
+    pos_a: int,
+    mut_a: str,
+    mut_a_label: str,
+    model_key: str,
+    top_k: int,
+    comp_df: pd.DataFrame,
+) -> None:
+    """Interactive Ampicillin vs. Cefotaxime ECharts scatter & downloadable shift table."""
+    if comp_df.empty:
+        return
+
+    with st.container(border=True):
+        hdr_l, hdr_r = st.columns([3.2, 1.0], vertical_alignment="center")
+        with hdr_l:
+            st.subheader(f"CTX-M-14 substrate shift: Ampicillin vs. Cefotaxime ({mut_a_label})")
+        with hdr_r:
+            st.download_button(
+                "Export Shift CSV",
+                data=comp_df.to_csv(index=False).encode("utf-8"),
+                file_name=f"ctxm14_{mut_a_label}_substrate_shift.csv",
+                mime="text/csv",
+                icon=":material/download:",
+                width="stretch",
+                key="download_shift_csv",
+            )
+
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Amp-only rescues", int((comp_df["rescue_class"] == "Amp-only").sum()))
+        m2.metric("Ctx-only rescues", int((comp_df["rescue_class"] == "Ctx-only").sum()))
+        m3.metric("Shared (Amp + Ctx) rescues", int((comp_df["rescue_class"] == "Shared (Amp + Ctx)").sum()))
+
+        sc_left, sc_right = st.columns(2)
+        pred_opt, pred_df = build_ctxm14_substrate_echarts(comp_df, mode="predicted")
+        exp_opt, exp_df = build_ctxm14_substrate_echarts(comp_df, mode="experimental")
+
+        with sc_left:
+            st.markdown("**Predicted $\\Delta_{\\text{epi}}$ shift** (click any point to inspect)")
+            pred_ev = st.echarts_chart(
+                pred_opt,
+                height=360,
+                on_select="rerun",
+                key="ctxm14_pred_scatter",
+                alt=(
+                    f"Interactive scatter plot comparing predicted Ampicillin versus Cefotaxime "
+                    f"epistasis for {mut_a_label}, colored by rescue specificity"
+                ),
+            )
+        with sc_right:
+            st.markdown("**Experimental $\\Delta_{\\text{epi}}$ shift** (click any point to inspect)")
+            exp_ev = st.echarts_chart(
+                exp_opt,
+                height=360,
+                on_select="rerun",
+                key="ctxm14_exp_scatter",
+                alt=(
+                    f"Interactive scatter plot comparing experimental Ampicillin versus Cefotaxime "
+                    f"epistasis for {mut_a_label}, colored by rescue specificity"
+                ),
+            )
+
+        # Show clicked point details if the user selected a point on either scatter chart
+        clicked_row = None
+        for ev, src_df in [(pred_ev, pred_df), (exp_ev, exp_df)]:
+            selected = getattr(ev.selection, "selected", None) if ev is not None else None
+            if selected:
+                first_sel = selected[0]
+                cls_name = first_sel.get("series_name")
+                idxs = first_sel.get("data_indices") or []
+                if cls_name and idxs:
+                    sub = src_df[src_df["rescue_class"] == cls_name].reset_index(drop=True)
+                    if 0 <= int(idxs[0]) < len(sub):
+                        clicked_row = sub.iloc[int(idxs[0])]
+                        break
+
+        if clicked_row is not None:
+            st.info(
+                f"**{clicked_row['rescue_mut']}** ({clicked_row['rescue_class']}) — "
+                f"Amp Rank #{int(clicked_row['rank_amp'])} (Pred Δ_epi {float(clicked_row['pred_delta_epi_amp']):+.3f}, "
+                f"Exp {float(clicked_row['exp_delta_epi_amp']):+.3f}) vs. "
+                f"Ctx Rank #{int(clicked_row['rank_ctx'])} (Pred Δ_epi {float(clicked_row['pred_delta_epi_ctx']):+.3f}, "
+                f"Exp {float(clicked_row['exp_delta_epi_ctx']):+.3f}) | "
+                f"Pred Shift (Ctx − Amp): {float(clicked_row['pred_epi_shift_ctx_minus_amp']):+.3f}",
+                title="Selected substrate-shift mutation",
+                icon=":material/science:",
+            )
+
+        comp_table = comp_df.sort_values(
+            "exp_epi_shift_ctx_minus_amp", key=lambda s: s.abs(), ascending=False
+        ).head(top_k)[
             [
-                "rank",
                 "rescue_mut",
-                "pred_delta_epi",
-                "pred_y_ab",
-                "y_add",
-                "cb_dist_A",
-                "dist_site_b_A",
-                "exp_delta_epi",
-                "exp_y_ab",
-                "exp_is_rescue",
+                "rescue_class",
+                "rank_amp",
+                "pred_delta_epi_amp",
+                "exp_delta_epi_amp",
+                "rank_ctx",
+                "pred_delta_epi_ctx",
+                "exp_delta_epi_ctx",
+                "pred_epi_shift_ctx_minus_amp",
             ]
         ].rename(
             columns={
-                "rank": "Rank",
                 "rescue_mut": "2nd-Shell Mut",
-                "pred_delta_epi": "Pred Δ_epi",
-                "pred_y_ab": "Pred ŷ_AB",
-                "y_add": "Additive y",
-                "cb_dist_A": "Cβ–Cβ (Å)",
-                "dist_site_b_A": "Site Dist (Å)",
-                "exp_delta_epi": "Exp Δ_epi",
-                "exp_y_ab": "Exp y_AB",
-                "exp_is_rescue": "True Rescue",
+                "rescue_class": "Substrate Class",
+                "rank_amp": "Amp Rank",
+                "pred_delta_epi_amp": "Pred Δ_epi (Amp)",
+                "exp_delta_epi_amp": "Exp Δ_epi (Amp)",
+                "rank_ctx": "Ctx Rank",
+                "pred_delta_epi_ctx": "Pred Δ_epi (Ctx)",
+                "exp_delta_epi_ctx": "Exp Δ_epi (Ctx)",
+                "pred_epi_shift_ctx_minus_amp": "Pred Shift (Ctx - Amp)",
             }
         )
-        display_df["True Rescue"] = display_df["True Rescue"].map({1: "YES", 0: "no"})
-        table_event = st.dataframe(
-            display_df,
-            key="candidate_table",
-            on_select="rerun",
-            selection_mode="single-row",
+        st.dataframe(
+            comp_table,
             width="stretch",
             hide_index=True,
-            alt=(
-                f"Ranked top {top_k} predicted second-shell rescue candidates for "
-                f"{mut_a_label} in {DATASET_DISPLAY[dataset_key]}"
-            ),
+            alt=f"Comparison of Ampicillin and Cefotaxime second-shell rescue ranks and epistasis shifts for {mut_a_label}",
             column_config={
-                "Rank": st.column_config.NumberColumn("Rank", format="%d"),
-                "Pred Δ_epi": st.column_config.NumberColumn("Pred Δ_epi", format="%+.3f"),
-                "Pred ŷ_AB": st.column_config.NumberColumn("Pred ŷ_AB", format="%+.3f"),
-                "Additive y": st.column_config.NumberColumn("Additive y", format="%+.3f"),
-                "Cβ–Cβ (Å)": st.column_config.NumberColumn("Cβ–Cβ (Å)", format="%.2f"),
-                "Site Dist (Å)": st.column_config.NumberColumn("Site Dist (Å)", format="%.2f"),
-                "Exp Δ_epi": st.column_config.NumberColumn("Exp Δ_epi", format="%+.3f"),
-                "Exp y_AB": st.column_config.NumberColumn("Exp y_AB", format="%+.3f"),
+                "Amp Rank": st.column_config.NumberColumn(format="%d"),
+                "Pred Δ_epi (Amp)": st.column_config.NumberColumn(format="%+.3f"),
+                "Exp Δ_epi (Amp)": st.column_config.NumberColumn(format="%+.3f"),
+                "Ctx Rank": st.column_config.NumberColumn(format="%d"),
+                "Pred Δ_epi (Ctx)": st.column_config.NumberColumn(format="%+.3f"),
+                "Exp Δ_epi (Ctx)": st.column_config.NumberColumn(format="%+.3f"),
+                "Pred Shift (Ctx - Amp)": st.column_config.NumberColumn(format="%+.3f"),
             },
         )
 
-        selected_rows = list(table_event.selection.rows)
-        prev_rows = st.session_state.get("prev_table_rows", [])
-        if selected_rows != prev_rows:
-            st.session_state["prev_table_rows"] = selected_rows
-            if selected_rows:
-                sel_idx = max(0, min(int(selected_rows[0]), len(top_df) - 1))
-                st.session_state["focused_cand_idx"] = sel_idx
-                st.session_state["focus_cand_select"] = sel_idx
 
-    with col_3d:
-        st.subheader("3D wild-type structure viewer")
-        ctrl_select, ctrl_recenter = st.columns([3.2, 1.0], vertical_alignment="bottom")
-        with ctrl_select:
-            # Clamp selectbox state before widget instantiation
-            cur_sel = max(0, min(int(st.session_state["focus_cand_select"]), len(top_df) - 1))
-            if st.session_state["focus_cand_select"] != cur_sel:
-                st.session_state["focus_cand_select"] = cur_sel
-            st.selectbox(
-                "Focused 2nd-shell candidate",
-                options=list(range(len(top_df))),
-                key="focus_cand_select",
-                on_change=_on_focus_select_change,
-                format_func=lambda i: (
-                    f"Rank #{int(top_df.iloc[i]['rank'])}: {top_df.iloc[i]['rescue_mut']} "
-                    f"(Cβ–Cβ {float(top_df.iloc[i]['cb_dist_A']):.2f} Å, "
-                    f"Δ̂_epi={float(top_df.iloc[i]['pred_delta_epi']):+.2f})"
+def render_benchmark_explorer_tab(active_dataset_key: str) -> None:
+    """Lazy-loaded Benchmark, 3D Ablation, Top-K Hit-Rate, and LOPO Explorer tab."""
+    tables = load_benchmark_tables()
+    bench_df = tables["benchmark"]
+    ablation_df = tables["ablation"]
+    lopo_df = tables["lopo"]
+    topk_df = tables["topk"]
+
+    metric_map = {
+        "spearman_delta_epi": "Spearman ρ(Δ_epi)",
+        "spearman_y_ab": "Spearman ρ(y_AB)",
+        "auprc": "AUPRC",
+        "top5_hit_rate": "Top-5 Rescue Hit Rate",
+    }
+
+    with st.container(border=True):
+        st.subheader("Model performance across generalization regimes")
+        b_col1, b_col2 = st.columns([1.4, 2.0], vertical_alignment="bottom")
+        with b_col1:
+            bench_ds = st.selectbox(
+                "Benchmark dataset",
+                options=list(DATASET_DISPLAY.keys()),
+                index=list(DATASET_DISPLAY.keys()).index(active_dataset_key),
+                format_func=lambda k: DATASET_DISPLAY[k],
+                key="bench_ds_select",
+            )
+        with b_col2:
+            bench_metric = st.segmented_control(
+                "Metric",
+                options=list(metric_map.keys()),
+                default="spearman_delta_epi",
+                format_func=lambda m: metric_map[m],
+                key="bench_metric_seg",
+            )
+            if bench_metric is None:
+                bench_metric = "spearman_delta_epi"
+
+        st.echarts_chart(
+            build_benchmark_bar_option(
+                bench_df,
+                dataset_key=bench_ds,
+                metric_col=bench_metric,
+                metric_label=metric_map[bench_metric],
+            ),
+            height=360,
+            key="bench_bar_chart",
+            alt=(
+                f"Grouped bar chart comparing all five models on {metric_map[bench_metric]} "
+                f"across generalization splits for {DATASET_DISPLAY[bench_ds]}"
+            ),
+        )
+
+    col_ab, col_tk = st.columns(2)
+    with col_ab:
+        with st.container(border=True):
+            st.subheader("Controlled 3D geometry ablation (Seq-only vs. Seq + 3D)")
+            scope_labels = {"all_pairs": "All test pairs", "unseen_1st_2nd": "Unseen 1st–2nd shell pairs"}
+            ab_scope = st.segmented_control(
+                "Evaluation scope",
+                options=["all_pairs", "unseen_1st_2nd"],
+                default="unseen_1st_2nd",
+                format_func=lambda s: scope_labels[s],
+                key="ablation_scope_seg",
+            )
+            if ab_scope is None:
+                ab_scope = "unseen_1st_2nd"
+
+            st.echarts_chart(
+                build_ablation_bar_option(ablation_df, scope=ab_scope),
+                height=350,
+                key="ablation_bar_chart",
+                alt=(
+                    f"Comparison of sequence-only versus sequence-plus-3D PyTorch models on "
+                    f"epistasis Spearman correlation for {scope_labels[ab_scope]}"
                 ),
             )
-        with ctrl_recenter:
-            if st.button(
-                "Recenter",
-                key="recenter_view_btn",
-                icon=":material/center_focus_strong:",
+
+    with col_tk:
+        with st.container(border=True):
+            st.subheader("Top-K compensatory rescue hit-rate curves")
+            tk_c1, tk_c2 = st.columns([1.6, 1.0], vertical_alignment="bottom")
+            with tk_c1:
+                tk_ds = st.selectbox(
+                    "Curve dataset",
+                    options=list(DATASET_DISPLAY.keys()),
+                    index=list(DATASET_DISPLAY.keys()).index(active_dataset_key),
+                    format_func=lambda k: DATASET_DISPLAY[k],
+                    key="topk_ds_select",
+                )
+            with tk_c2:
+                tk_split = st.segmented_control(
+                    "Split",
+                    options=["held_out_rescue", "lopo"],
+                    default="held_out_rescue",
+                    format_func=lambda s: SPLIT_LABELS[s],
+                    key="topk_split_seg",
+                )
+                if tk_split is None:
+                    tk_split = "held_out_rescue"
+
+            st.echarts_chart(
+                build_topk_curve_option(topk_df, dataset_key=tk_ds, split_key=tk_split),
+                height=350,
+                key="topk_curve_chart",
+                alt=(
+                    f"Top-K rescue hit-rate curves from K equals 1 to 20 across models on "
+                    f"{DATASET_DISPLAY[tk_ds]} under {SPLIT_LABELS[tk_split]}"
+                ),
+            )
+
+    with st.container(border=True):
+        lopo_hdr, lopo_dl = st.columns([3.0, 1.0], vertical_alignment="center")
+        with lopo_hdr:
+            st.subheader("Leave-one-protein-out (LOPO) zero-shot transfer metrics")
+        with lopo_dl:
+            st.download_button(
+                "Export LOPO CSV",
+                data=lopo_df.to_csv(index=False).encode("utf-8"),
+                file_name="lopo_metrics.csv",
+                mime="text/csv",
+                icon=":material/download:",
                 width="stretch",
-                help="Smoothly recenter the 3D camera on the active mutation pair",
-            ):
-                st.session_state["recenter_seq"] = int(st.session_state["recenter_seq"]) + 1
-
-        show_all_labels = st.toggle(
-            "Show labels for all Top-K 2nd-shell sites",
-            value=True,
-            key="show_all_labels",
+                key="download_lopo_csv",
+            )
+        lopo_disp = lopo_df[
+            [
+                "dataset",
+                "model",
+                "n_test",
+                "n_rescues",
+                "spearman_y_ab",
+                "spearman_delta_epi",
+                "auroc",
+                "auprc",
+                "top5_hit_rate",
+                "top10_hit_rate",
+            ]
+        ].copy()
+        lopo_disp["model"] = lopo_disp["model"].map(MODEL_LABELS).fillna(lopo_disp["model"])
+        lopo_disp = lopo_disp.rename(
+            columns={
+                "dataset": "Target Dataset",
+                "model": "Model",
+                "n_test": "N Test",
+                "n_rescues": "Rescues",
+                "spearman_y_ab": "ρ(y_AB)",
+                "spearman_delta_epi": "ρ(Δ_epi)",
+                "auroc": "AUROC",
+                "auprc": "AUPRC",
+                "top5_hit_rate": "Top-5 Hit",
+                "top10_hit_rate": "Top-10 Hit",
+            }
         )
-
-        focused_idx = max(0, min(int(st.session_state["focused_cand_idx"]), len(top_df) - 1))
-        insp = top_df.iloc[focused_idx]
-        protein = DATASET_TO_PROTEIN[dataset_key]
-        meta = load_protein_meta()[protein]
-        pdb_path = get_viewer_pdb_path(dataset_key)
-        lig_cfg = CTXM14_LIGAND_VIEWER_CFG.get(dataset_key)
-
-        payload = build_viewer_payload(
-            dataset_key=dataset_key,
-            top_df=top_df,
-            focused_idx=focused_idx,
-            pos_a=pos_a,
-            wt_a=wt_a,
-            mut_a=mut_a,
-            meta=meta,
-            pdb_path=pdb_path,
-            ligand_cfg=lig_cfg,
-            show_all_labels=show_all_labels,
-            recenter_seq=int(st.session_state["recenter_seq"]),
-        )
-        render_persistent_mol3d_viewer(
-            payload,
-            key="mol3d_viewer",
-            on_clicked_pos_b_change=_on_3d_residue_click,
-        )
-
-        pdb_name = pdb_path.name
-        n_unique_sites = len(payload["second_shell_sites"])
-        context_note = {
-            "ctxm14_amp": "**Cyan** ball-and-stick = bound Ampicillin (`AIX`); amber sticks = catalytic quartet (S70, K73, S130, E166).",
-            "ctxm14_ctx": "**Magenta** ball-and-stick = bound Cefotaxime (`CE3`); amber sticks = catalytic quartet (S70, K73, S130, E166).",
-            "trpb": "**Amber** ball-and-stick = bound PLP cofactor.",
-            "gb1": "**Blue** ribbon = bound IgG-Fc partner chain (Chain A).",
-        }[dataset_key]
-        st.caption(
-            f"PDB `{pdb_name}` | **Red** = 1st-shell `{mut_a_label}` | "
-            f"**Bright green** = focused 2nd-shell `#{int(insp['rank'])} {insp['rescue_mut']}` | "
-            f"**Teal/mint** = all {n_unique_sites} Top-{top_k} 2nd-shell site(s) shown simultaneously (`★` = experimental rescue) | "
-            f"{context_note}"
+        st.dataframe(
+            lopo_disp,
+            hide_index=True,
+            width="stretch",
+            alt="Leave-one-protein-out zero-shot cross-protein transfer benchmark metrics across all models",
+            column_config={
+                "N Test": st.column_config.NumberColumn(format="%d"),
+                "Rescues": st.column_config.NumberColumn(format="%d"),
+                "ρ(y_AB)": st.column_config.NumberColumn(format="%.4f"),
+                "ρ(Δ_epi)": st.column_config.NumberColumn(format="%.4f"),
+                "AUROC": st.column_config.NumberColumn(format="%.4f"),
+                "AUPRC": st.column_config.NumberColumn(format="%.4f"),
+                "Top-5 Hit": st.column_config.NumberColumn(format="%.3f"),
+                "Top-10 Hit": st.column_config.NumberColumn(format="%.3f"),
+            },
         )
 
 
 def main() -> None:
     st.set_page_config(
-        page_title="First-to-Second Shell Compensatory Rescue Recommender",
+        page_title="FP_MutPred — First-to-Second Shell Compensatory Rescue Recommender",
         layout="wide",
     )
 
     st.title("First-to-second shell epistasis & compensatory rescue recommender")
     st.caption(
         "Powered by frozen ESM-2 (`esm2_t12_35M_UR50D`) delta embeddings, BioPython 3D PDB geometry, "
-        "and trained PyTorch / LightGBM checkpoints (`results/checkpoints/`)."
+        "persistent 3Dmol.js multi-residue visualization, and saved PyTorch / LightGBM checkpoints."
     )
 
-    # Sidebar controls
+    # Sidebar controls with URL query-param deep linking
     with st.sidebar:
         st.header("Query configuration")
         dataset_key = st.selectbox(
@@ -746,19 +1166,22 @@ def main() -> None:
             options=list(DATASET_DISPLAY.keys()),
             format_func=lambda k: DATASET_DISPLAY[k],
             index=0,
-            key="dataset_select",
+            key="dataset",
+            bind="query-params",
         )
         model_key = st.selectbox(
             "Saved checkpoint model",
             options=list(MODEL_DISPLAY.keys()),
             format_func=lambda k: MODEL_DISPLAY[k],
             index=0,
-            key="model_select",
+            key="model",
+            bind="query-params",
         )
         only_rescued = st.checkbox(
             "Only show 1st-shell mutants with known 2nd-shell rescues",
             value=True,
-            key="only_rescued_cb",
+            key="only_rescued",
+            bind="query-params",
         )
 
         df = load_dataset(dataset_key)
@@ -770,7 +1193,9 @@ def main() -> None:
                 df, only_with_2nd_shell_rescues=False
             )
 
-        # Pick biologically informative default if available
+        mut_by_label: Dict[str, Dict[str, object]] = {str(opt["label"]): opt for opt in mut_options}
+        mut_labels: List[str] = list(mut_by_label.keys())
+
         default_idx = 0
         pref = DEFAULT_MUTATION_PREFERENCE.get(dataset_key)
         if pref is not None:
@@ -779,22 +1204,34 @@ def main() -> None:
                     default_idx = i
                     break
 
-        selected_opt = st.selectbox(
+        # If dataset/filter changed and prior mutation isn't in this dataset, clear stale key cleanly
+        if "mut" in st.session_state and st.session_state["mut"] not in mut_by_label:
+            del st.session_state["mut"]
+
+        selected_mut_label = st.selectbox(
             "Deleterious 1st-shell mutation (y_A < -0.30)",
-            options=mut_options,
+            options=mut_labels,
             index=default_idx,
-            key="mut_select",
-            format_func=lambda r: (
-                f"{r['label']}  (y_A={r['y_a']:.2f} | {r['n_2nd_rescues']} true 2nd-shell rescues)"
+            key="mut",
+            bind="query-params",
+            format_func=lambda lbl: (
+                f"{lbl}  (y_A={float(mut_by_label[lbl]['y_a']):.2f} | "
+                f"{int(mut_by_label[lbl]['n_2nd_rescues'])} true 2nd-shell rescues)"
             ),
         )
+        selected_opt = mut_by_label[selected_mut_label]
+
         top_k = st.slider(
             "Top-K 2nd-shell candidates",
             min_value=5,
             max_value=20,
             value=10,
             step=1,
-            key="top_k_slider",
+            key="top_k",
+            bind="query-params",
+        )
+        st.caption(
+            "Tip: Query selections sync automatically to the URL so you can bookmark or share any case study."
         )
 
     pos_a = int(selected_opt["pos_a"])
@@ -802,114 +1239,78 @@ def main() -> None:
     mut_a = str(selected_opt["mut_a"])
     mut_a_label = str(selected_opt["label"])
 
-    ranked = cached_rank_second_shell_rescues(dataset_key, model_key, pos_a=pos_a, mut_a=mut_a)
-    if ranked.empty:
-        st.warning(f"No 2nd-shell partner candidates found for {mut_a_label} in {dataset_key}.")
-        return
-
-    top_df = ranked.head(top_k).copy()
-    n_true_total = int(ranked["exp_is_rescue"].sum())
-    n_true_in_k = int(top_df["exp_is_rescue"].sum())
-    top1 = top_df.iloc[0]
-
-    # Top KPI row
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("1st-shell mutant", mut_a_label, f"y_A = {float(top1['y_a']):.2f} (log10)")
-    c2.metric("1st-shell dist. to active site / Fc", f"{float(top1['dist_site_a_A']):.2f} Å", "1st shell (<5 Å)")
-    c3.metric(
-        "Top-1 predicted 2nd-shell rescue",
-        str(top1["rescue_mut"]),
-        f"Δ̂_epi = {float(top1['pred_delta_epi']):+.2f} | ŷ_AB = {float(top1['pred_y_ab']):+.2f}",
-    )
-    c4.metric(
-        f"Experimental rescues in Top-{top_k}",
-        f"{n_true_in_k} / {n_true_total}",
-        f"Hit@{top_k}: {'YES' if n_true_in_k > 0 else 'NO'}" if n_true_total > 0 else "0 true rescues",
+    tab_rec, tab_bench = st.tabs(
+        [
+            ":material/biotech: Rescue recommender",
+            ":material/analytics: Benchmark & ablations",
+        ],
+        on_change="rerun",
     )
 
-    st.divider()
+    if tab_rec.open:
+        with tab_rec:
+            ranked = cached_rank_second_shell_rescues(dataset_key, model_key, pos_a=pos_a, mut_a=mut_a)
+            if ranked.empty:
+                st.warning(f"No 2nd-shell partner candidates found for {mut_a_label} in {dataset_key}.")
+                return
 
-    # Main 2-column interactive section isolated in @st.fragment
-    render_candidates_and_viewer(
-        dataset_key=dataset_key,
-        model_key=model_key,
-        pos_a=pos_a,
-        wt_a=wt_a,
-        mut_a=mut_a,
-        mut_a_label=mut_a_label,
-        top_df=top_df,
-        top_k=top_k,
-    )
+            top_df = ranked.head(top_k).copy()
+            n_true_total = int(ranked["exp_is_rescue"].sum())
+            n_true_in_k = int(top_df["exp_is_rescue"].sum())
+            top1 = top_df.iloc[0]
 
-    # CTX-M-14 Side-by-Side Substrate Comparison (Ampicillin vs. Cefotaxime)
-    if DATASET_TO_PROTEIN[dataset_key] == "ctxm14":
-        st.divider()
-        st.subheader(f"CTX-M-14 substrate shift comparison: Ampicillin vs. Cefotaxime ({mut_a_label})")
-        comp_df = cached_ctxm14_substrate_comparison(pos_a, mut_a, model_key)
-        if not comp_df.empty:
-            m1, m2, m3 = st.columns(3)
-            m1.metric("Amp-only rescues", int((comp_df["rescue_class"] == "Amp-only").sum()))
-            m2.metric("Ctx-only rescues", int((comp_df["rescue_class"] == "Ctx-only").sum()))
-            m3.metric("Shared (Amp + Ctx) rescues", int((comp_df["rescue_class"] == "Shared (Amp + Ctx)").sum()))
+            with st.container(border=True):
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric("1st-shell mutant", mut_a_label, f"y_A = {float(top1['y_a']):.2f} (log10)")
+                c2.metric(
+                    "1st-shell dist. to active site / Fc",
+                    f"{float(top1['dist_site_a_A']):.2f} Å",
+                    "1st shell (<5 Å)",
+                )
+                c3.metric(
+                    "Top-1 predicted 2nd-shell rescue",
+                    str(top1["rescue_mut"]),
+                    f"Δ̂_epi = {float(top1['pred_delta_epi']):+.2f} | ŷ_AB = {float(top1['pred_y_ab']):+.2f}",
+                )
+                c4.metric(
+                    f"Experimental rescues in Top-{top_k}",
+                    f"{n_true_in_k} / {n_true_total}",
+                    f"Hit@{top_k}: {'YES' if n_true_in_k > 0 else 'NO'}" if n_true_total > 0 else "0 true rescues",
+                )
 
-            fig_shift = plot_substrate_shift_chart(comp_df, mut_a_label)
-            st.pyplot(
-                fig_shift,
-                width="stretch",
-                alt=(
-                    f"Side-by-side scatter plots comparing Ampicillin versus Cefotaxime predicted and "
-                    f"experimental pairwise epistasis for {mut_a_label}"
-                ),
+            comp_df = (
+                cached_ctxm14_substrate_comparison(pos_a, mut_a, model_key)
+                if DATASET_TO_PROTEIN[dataset_key] == "ctxm14"
+                else pd.DataFrame()
             )
-            plt.close(fig_shift)
+            substrate_class_by_pos = _build_substrate_class_by_pos(comp_df) if not comp_df.empty else None
 
-            comp_table = comp_df.sort_values(
-                "exp_epi_shift_ctx_minus_amp", key=lambda s: s.abs(), ascending=False
-            ).head(top_k)[
-                [
-                    "rescue_mut",
-                    "rescue_class",
-                    "rank_amp",
-                    "pred_delta_epi_amp",
-                    "exp_delta_epi_amp",
-                    "rank_ctx",
-                    "pred_delta_epi_ctx",
-                    "exp_delta_epi_ctx",
-                    "pred_epi_shift_ctx_minus_amp",
-                ]
-            ].rename(
-                columns={
-                    "rescue_mut": "2nd-Shell Mut",
-                    "rescue_class": "Substrate Class",
-                    "rank_amp": "Amp Rank",
-                    "pred_delta_epi_amp": "Pred Δ_epi (Amp)",
-                    "exp_delta_epi_amp": "Exp Δ_epi (Amp)",
-                    "rank_ctx": "Ctx Rank",
-                    "pred_delta_epi_ctx": "Pred Δ_epi (Ctx)",
-                    "exp_delta_epi_ctx": "Exp Δ_epi (Ctx)",
-                    "pred_epi_shift_ctx_minus_amp": "Pred Shift (Ctx - Amp)",
-                }
+            render_candidates_and_viewer(
+                dataset_key=dataset_key,
+                model_key=model_key,
+                pos_a=pos_a,
+                wt_a=wt_a,
+                mut_a=mut_a,
+                mut_a_label=mut_a_label,
+                ranked_df=ranked,
+                top_df=top_df,
+                top_k=top_k,
+                substrate_class_by_pos=substrate_class_by_pos,
             )
-            st.dataframe(
-                comp_table,
-                width="stretch",
-                hide_index=True,
-                alt=(
-                    f"Comparison of Ampicillin and Cefotaxime second-shell rescue ranks and epistasis "
-                    f"shifts for {mut_a_label}"
-                ),
-                column_config={
-                    "Amp Rank": st.column_config.NumberColumn("Amp Rank", format="%d"),
-                    "Pred Δ_epi (Amp)": st.column_config.NumberColumn("Pred Δ_epi (Amp)", format="%+.3f"),
-                    "Exp Δ_epi (Amp)": st.column_config.NumberColumn("Exp Δ_epi (Amp)", format="%+.3f"),
-                    "Ctx Rank": st.column_config.NumberColumn("Ctx Rank", format="%d"),
-                    "Pred Δ_epi (Ctx)": st.column_config.NumberColumn("Pred Δ_epi (Ctx)", format="%+.3f"),
-                    "Exp Δ_epi (Ctx)": st.column_config.NumberColumn("Exp Δ_epi (Ctx)", format="%+.3f"),
-                    "Pred Shift (Ctx - Amp)": st.column_config.NumberColumn(
-                        "Pred Shift (Ctx - Amp)", format="%+.3f"
-                    ),
-                },
-            )
+
+            if DATASET_TO_PROTEIN[dataset_key] == "ctxm14" and not comp_df.empty:
+                render_ctxm14_substrate_section(
+                    pos_a=pos_a,
+                    mut_a=mut_a,
+                    mut_a_label=mut_a_label,
+                    model_key=model_key,
+                    top_k=top_k,
+                    comp_df=comp_df,
+                )
+
+    if tab_bench.open:
+        with tab_bench:
+            render_benchmark_explorer_tab(active_dataset_key=dataset_key)
 
 
 if __name__ == "__main__":
