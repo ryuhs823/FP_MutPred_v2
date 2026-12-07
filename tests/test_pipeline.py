@@ -366,6 +366,11 @@ def test_streamlit_demo_headless_smoke() -> None:
     assert not at.exception, f"Error clicking recenter_view_btn: {at.exception}"
     assert at.session_state["recenter_seq"] == prev_recenter + 1
 
+    # Switch partner shell modes (1st + 2nd, 2nd only, All shells)
+    for p_mode in ["2nd_only", "all", "1st_and_2nd"]:
+        at.sidebar.segmented_control(key="partner_shells").set_value(p_mode).run()
+        assert not at.exception, f"Error switching partner_shells to {p_mode}: {at.exception}"
+
     # Switch datasets including substrate->non-substrate fallback
     for ds_key in ["ctxm14_ctx", "trpb", "gb1"]:
         at.sidebar.selectbox[0].select(ds_key).run()
@@ -408,6 +413,16 @@ def test_mol3d_viewer_payload_simultaneous_residues() -> None:
         load_pdb_structure_cache,
         summarize_second_shell_sites,
     )
+
+    # Verify 1st-shell partner ranking captures BOTH forward and reversed (pos_b < pos_a) 1st-1st pairs
+    amp_both = demo.cached_rank_partner_rescues("ctxm14_amp", "pytorch_seq_plus_3d", 105, "W", ("1st", "2nd"))
+    amp_both_pos = set(amp_both["pos_b"].astype(int).tolist())
+    assert 70 in amp_both_pos and 73 in amp_both_pos  # reversed 1st-1st pairs (pos < 105)
+    assert 106 in amp_both_pos and 167 in amp_both_pos  # forward 2nd & 1st pairs (pos > 105)
+    assert set(amp_both["partner_shell"].unique()) == {"1st", "2nd"}
+
+    trpb_both = demo.cached_rank_partner_rescues("trpb", "pytorch_seq_plus_3d", 228, "G", ("1st", "2nd"))
+    assert {184, 227}.issubset(set(trpb_both["pos_b"].astype(int).tolist()))
 
     # Verify site-level aggregation eliminates duplicate positions and populates advantageous hover mutations
     amp_ranked = demo.cached_rank_second_shell_rescues("ctxm14_amp", "pytorch_seq_plus_3d", pos_a=105, mut_a="W")
