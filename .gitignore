@@ -11,7 +11,13 @@ __pycache__/
 .vscode/
 .idea/
 
-# Large regenerable data & caches (reproducible via scripts/)
-data/raw/
-data/cache/
+# Large raw DMS files (reproducible via scripts/prepare_data.py)
+# Keep the 6 small WT/holo PDBs (~2.3 MB) and data/cache/ (~15 MB) tracked for zero-setup clone!
+data/raw/*
+!data/raw/1YLT.pdb
+!data/raw/4PM5.pdb
+!data/raw/7K2Y.pdb
+!data/raw/8VHH.pdb
+!data/raw/1FCC.pdb
+!data/raw/6VJJ.pdb
 *.part
