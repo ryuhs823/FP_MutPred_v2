@@ -206,6 +206,8 @@ def rank_second_shell_rescues(
             "y_add": cand["y_a"] + cand["y_b"] - cand["y_wt"],
             "y_a": cand["y_a"],
             "y_b": cand["y_b"],
+            "y_b_source": "Measured",
+            "pair_status": "Measured",
             "cb_dist_A": bundle.geom[:, 0],
             "min_heavy_dist_A": bundle.geom[:, 1],
             "dist_site_a_A": bundle.geom[:, 2],
@@ -221,17 +223,222 @@ def rank_second_shell_rescues(
     return out
 
 
+def _fit_llr_to_single_fitness(
+    df: pd.DataFrame,
+    llr_map: Dict[Tuple[int, str], float],
+) -> Tuple[float, float, float]:
+    """Fit a bounded, non-negative linear calibration from ESM-2 LLR -> single-mutant y_B.
+
+    Used strictly as a transparent proxy for unmeasured 2nd-shell PDB sites (e.g., novel
+    positions in CTX-M-14 and TrpB where no experimental y_B was collected). Measured
+    2nd-shell single mutants always use their true experimental y_B.
+    """
+    singles: Dict[Tuple[int, str], List[float]] = {}
+    for p_col, m_col, y_col in [("pos_a", "mut_a", "y_a"), ("pos_b", "mut_b", "y_b")]:
+        for p, m, y in zip(df[p_col].astype(int), df[m_col].astype(str), df[y_col].to_numpy(dtype=np.float64)):
+            singles.setdefault((p, m), []).append(float(y))
+
+    xs: List[float] = []
+    ys: List[float] = []
+    for k, vals in singles.items():
+        if k in llr_map:
+            xs.append(float(llr_map[k]))
+            ys.append(float(np.mean(vals)))
+
+    if len(xs) < 5:
+        return 0.0, 0.0, -2.0
+    x_arr = np.asarray(xs, dtype=np.float64)
+    y_arr = np.asarray(ys, dtype=np.float64)
+    y_floor = float(np.quantile(y_arr, 0.02))
+    if float(np.std(x_arr)) < 1e-6:
+        return 0.0, float(np.median(y_arr)), y_floor
+    slope, intercept = np.polyfit(x_arr, y_arr, 1)
+    if slope < 0.0:
+        return 0.0, float(np.median(y_arr)), y_floor
+    return float(slope), float(intercept), y_floor
+
+
+def rank_virtual_second_shell_rescues(
+    df: pd.DataFrame,
+    store: FeatureStore,
+    model,
+    dataset_key: str,
+    pos_a: int,
+    mut_a: str,
+    *,
+    rank_by: str = "pred_y_ab",
+    only_untested: bool = False,
+) -> pd.DataFrame:
+    """Virtually screen ALL PDB 2nd-shell positions x all 19 AAs for 1st-shell mutant (pos_a, mut_a)."""
+    protein = DATASET_TO_PROTEIN[dataset_key]
+    if not store.has_virtual_2nd_shell(protein):
+        return rank_second_shell_rescues(df, store, model, pos_a=pos_a, mut_a=mut_a)
+
+    vcache = store.get_virtual_2nd_shell(protein)
+    second_shell_wt: Dict[int, str] = vcache["second_shell_wt"]
+    all_2nd_muts: List[Tuple[int, str]] = vcache["mut_keys"]
+    v_llr_map: Dict[Tuple[int, str], float] = vcache["masked_llr"]
+
+    # Retrieve WT amino acid, y_a, and y_wt for the chosen 1st-shell mutation
+    ref_rows = df[
+        (df["pos_a"] == int(pos_a))
+        & (df["mut_a"] == str(mut_a))
+        & (df["shell_a"] == "1st")
+        & (df["shell_b"] == "2nd")
+        & (df["y_a"] < TAU_DEL)
+    ]
+    if ref_rows.empty:
+        ref_rows = df[(df["pos_a"] == int(pos_a)) & (df["mut_a"] == str(mut_a))]
+    if ref_rows.empty:
+        return pd.DataFrame()
+    wt_a = str(ref_rows["wt_a"].iloc[0])
+    y_a_val = float(ref_rows["y_a"].mean())
+    y_wt_val = float(ref_rows["y_wt"].mean())
+
+    # Lookup measured single-mutant fitness y_B across the dataset
+    single_lists: Dict[Tuple[int, str], List[float]] = {}
+    for p_col, m_col, y_col in [("pos_a", "mut_a", "y_a"), ("pos_b", "mut_b", "y_b")]:
+        for p, m, y in zip(df[p_col].astype(int), df[m_col].astype(str), df[y_col].to_numpy(dtype=np.float64)):
+            single_lists.setdefault((p, m), []).append(float(y))
+    measured_singles: Dict[Tuple[int, str], float] = {k: float(np.mean(v)) for k, v in single_lists.items()}
+
+    # Lookup experimentally measured double mutants for this specific (pos_a, mut_a)
+    meas_doubles: Dict[Tuple[int, str], Tuple[float, float, float, float, int]] = {}
+    meas_sub = df[
+        (df["pos_a"] == int(pos_a))
+        & (df["mut_a"] == str(mut_a))
+        & (df["shell_a"] == "1st")
+        & (df["shell_b"] == "2nd")
+    ]
+    for _, row in meas_sub.iterrows():
+        meas_doubles[(int(row["pos_b"]), str(row["mut_b"]))] = (
+            float(row["y_a"]),
+            float(row["y_b"]),
+            float(row["y_ab"]),
+            float(row["delta_epi"]),
+            int(row["is_rescue"]),
+        )
+
+    # Calibrate ESM-2 LLR -> y_B proxy strictly for unmeasured 2nd-shell PDB sites
+    base_esm = store._get_esm2(protein)
+    slope, intercept, y_floor = _fit_llr_to_single_fitness(df, base_esm["masked_llr"])
+
+    records: List[Dict[str, Any]] = []
+    for pb, mb in all_2nd_muts:
+        wb = str(second_shell_wt[pb])
+        key = (int(pb), str(mb))
+        if key in meas_doubles:
+            ya_row, yb_val, exp_y_ab, exp_depi, exp_res = meas_doubles[key]
+            pair_status = "Measured"
+            yb_source = "Measured"
+        elif key in measured_singles:
+            ya_row = y_a_val
+            yb_val = measured_singles[key]
+            exp_y_ab = np.nan
+            exp_depi = np.nan
+            exp_res = 0
+            pair_status = "Novel pair"
+            yb_source = "Measured"
+        else:
+            ya_row = y_a_val
+            llr_val = float(v_llr_map[key])
+            yb_val = float(np.clip(slope * llr_val + intercept, y_floor, 0.0))
+            exp_y_ab = np.nan
+            exp_depi = np.nan
+            exp_res = 0
+            pair_status = "Novel site"
+            yb_source = "ESM-2 est."
+
+        if only_untested and pair_status == "Measured":
+            continue
+
+        records.append(
+            {
+                "dataset": dataset_key,
+                "pos_a": int(pos_a),
+                "pos_b": int(pb),
+                "wt_a": wt_a,
+                "wt_b": wb,
+                "mut_a": str(mut_a),
+                "mut_b": str(mb),
+                "shell_a": "1st",
+                "shell_b": "2nd",
+                "shell_pair": "1st-2nd",
+                "y_wt": y_wt_val,
+                "y_a": ya_row,
+                "y_b": yb_val,
+                "y_b_source": yb_source,
+                "pair_status": pair_status,
+                "exp_y_ab": exp_y_ab,
+                "exp_delta_epi": exp_depi,
+                "exp_is_rescue": exp_res,
+            }
+        )
+
+    if not records:
+        return pd.DataFrame()
+
+    cand = pd.DataFrame(records)
+    bundle = store.build_features(cand)
+    preds = model.predict(cand, bundle)
+
+    out = pd.DataFrame(
+        {
+            "pos_a": cand["pos_a"].astype(int),
+            "wt_a": cand["wt_a"].astype(str),
+            "mut_a": cand["mut_a"].astype(str),
+            "pos_b": cand["pos_b"].astype(int),
+            "wt_b": cand["wt_b"].astype(str),
+            "mut_b": cand["mut_b"].astype(str),
+            "rescue_mut": cand["wt_b"].astype(str) + cand["pos_b"].astype(str) + cand["mut_b"].astype(str),
+            "pred_y_ab": preds.y_ab_pred,
+            "pred_delta_epi": preds.delta_epi_pred,
+            "y_add": cand["y_a"] + cand["y_b"] - cand["y_wt"],
+            "y_a": cand["y_a"],
+            "y_b": cand["y_b"],
+            "y_b_source": cand["y_b_source"].astype(str),
+            "pair_status": cand["pair_status"].astype(str),
+            "cb_dist_A": bundle.geom[:, 0],
+            "min_heavy_dist_A": bundle.geom[:, 1],
+            "dist_site_a_A": bundle.geom[:, 2],
+            "dist_site_b_A": bundle.geom[:, 3],
+            "sasa_b_A2": bundle.geom[:, 5],
+            "exp_y_ab": cand["exp_y_ab"],
+            "exp_delta_epi": cand["exp_delta_epi"],
+            "exp_is_rescue": cand["exp_is_rescue"].astype(int),
+        }
+    )
+    sort_col = "pred_delta_epi" if rank_by == "pred_delta_epi" else "pred_y_ab"
+    out = out.sort_values(sort_col, ascending=False, kind="mergesort").reset_index(drop=True)
+    out.insert(0, "rank", np.arange(1, len(out) + 1))
+    return out
+
+
 @st.cache_data(max_entries=256, show_spinner=False)
 def cached_rank_second_shell_rescues(
     dataset_key: str,
     model_key: str,
     pos_a: int,
     mut_a: str,
+    screen_mode: str = "dms",
+    rank_by: str = "pred_y_ab",
+    only_untested: bool = False,
 ) -> pd.DataFrame:
-    """Cache 2nd-shell rescue predictions so fragment interactions never rerun inference."""
+    """Cache 2nd-shell rescue predictions (DMS or full PDB virtual screen)."""
     df = load_dataset(dataset_key)
     store = load_feature_store()
     model = load_checkpoint(dataset_key, model_key)
+    if screen_mode == "virtual":
+        return rank_virtual_second_shell_rescues(
+            df,
+            store,
+            model,
+            dataset_key=dataset_key,
+            pos_a=pos_a,
+            mut_a=mut_a,
+            rank_by=rank_by,
+            only_untested=only_untested,
+        )
     return rank_second_shell_rescues(df, store, model, pos_a=pos_a, mut_a=mut_a)
 
 
@@ -240,10 +447,29 @@ def cached_model_agreement(
     dataset_key: str,
     pos_a: int,
     mut_a: str,
+    screen_mode: str = "dms",
+    rank_by: str = "pred_y_ab",
+    only_untested: bool = False,
 ) -> pd.DataFrame:
     """Compare PyTorch, LightGBM, and Additive rankings side by side for the same 1st-shell mutant."""
-    r_pt = cached_rank_second_shell_rescues(dataset_key, "pytorch_seq_plus_3d", pos_a, mut_a)
-    r_lgb = cached_rank_second_shell_rescues(dataset_key, "lightgbm", pos_a, mut_a)
+    r_pt = cached_rank_second_shell_rescues(
+        dataset_key,
+        "pytorch_seq_plus_3d",
+        pos_a,
+        mut_a,
+        screen_mode=screen_mode,
+        rank_by=rank_by,
+        only_untested=only_untested,
+    )
+    r_lgb = cached_rank_second_shell_rescues(
+        dataset_key,
+        "lightgbm",
+        pos_a,
+        mut_a,
+        screen_mode=screen_mode,
+        rank_by=rank_by,
+        only_untested=only_untested,
+    )
     if r_pt.empty or r_lgb.empty:
         return pd.DataFrame()
 
@@ -257,6 +483,7 @@ def cached_model_agreement(
             "pos_b",
             "mut_b",
             "rescue_mut",
+            "pair_status",
             "rank",
             "pred_y_ab",
             "pred_delta_epi",
@@ -358,18 +585,25 @@ def cached_first_shell_sites(dataset_key: str) -> List[Dict[str, Any]]:
 
 
 @st.cache_data(max_entries=16, show_spinner=False)
-def get_dataset_shell_positions(dataset_key: str) -> Tuple[List[int], List[int]]:
-    """Return sorted unique 1st-shell and 2nd-shell DMS positions for optional 3D shell overlay."""
+def get_dataset_shell_positions(
+    dataset_key: str,
+    include_full_pdb_2nd: bool = False,
+) -> Tuple[List[int], List[int]]:
+    """Return sorted unique 1st-shell and 2nd-shell positions for optional 3D shell overlay."""
     df = load_dataset(dataset_key)
     first_pos = sorted(
         set(df.loc[df["shell_a"] == "1st", "pos_a"].astype(int).tolist())
         | set(df.loc[df["shell_b"] == "1st", "pos_b"].astype(int).tolist())
     )
-    second_pos = sorted(
-        set(df.loc[df["shell_a"] == "2nd", "pos_a"].astype(int).tolist())
-        | set(df.loc[df["shell_b"] == "2nd", "pos_b"].astype(int).tolist())
+    second_set = set(df.loc[df["shell_a"] == "2nd", "pos_a"].astype(int).tolist()) | set(
+        df.loc[df["shell_b"] == "2nd", "pos_b"].astype(int).tolist()
     )
-    return first_pos, second_pos
+    if include_full_pdb_2nd:
+        store = load_feature_store()
+        protein = DATASET_TO_PROTEIN[dataset_key]
+        if store.has_virtual_2nd_shell(protein):
+            second_set |= set(int(p) for p in store.get_virtual_2nd_shell(protein)["second_shell_positions"])
+    return first_pos, sorted(second_set)
 
 
 def _get_cb_or_ca_xyz(pdb_path: Path, chain_id: str, pdb_resnum: int) -> Tuple[float, float, float]:
@@ -521,11 +755,14 @@ def render_candidates_and_viewer(
     viewer_body_slot: Any,
     charts_slot: Any,
     substrate_class_by_pos: Optional[Dict[int, str]] = None,
+    screen_mode: str = "dms",
+    rank_by: str = "pred_y_ab",
+    only_untested: bool = False,
 ) -> None:
     """Interactive site/mutation table, persistent multi-residue 3D viewer, and per-site analytics."""
     protein = DATASET_TO_PROTEIN[dataset_key]
     top_df = top_df.reset_index(drop=True)
-    sites_all_df = summarize_second_shell_sites(ranked_df)
+    sites_all_df = summarize_second_shell_sites(ranked_df, rank_by=rank_by)
     top_sites_df = sites_all_df.head(top_k).reset_index(drop=True)
 
     st.session_state.setdefault("recenter_seq", 0)
@@ -541,7 +778,17 @@ def render_candidates_and_viewer(
 
     is_site_mode = view_mode == "by_site" and not top_sites_df.empty
     active_df = top_sites_df if is_site_mode else top_df
-    ctx_key = (dataset_key, model_key, int(pos_a), str(mut_a), int(top_k), view_mode)
+    ctx_key = (
+        dataset_key,
+        model_key,
+        int(pos_a),
+        str(mut_a),
+        int(top_k),
+        view_mode,
+        screen_mode,
+        rank_by,
+        bool(only_untested),
+    )
     if st.session_state.get("viewer_ctx_key") != ctx_key:
         st.session_state["viewer_ctx_key"] = ctx_key
         st.session_state["focused_cand_idx"] = 0
@@ -615,6 +862,9 @@ def render_candidates_and_viewer(
             str(mut_a),
             int(top_k),
             view_mode,
+            screen_mode,
+            rank_by,
+            bool(only_untested),
         )
         st.session_state["focused_cand_idx"] = 0
         st.session_state["focus_cand_select"] = 0
@@ -627,15 +877,19 @@ def render_candidates_and_viewer(
                 pos_b_to_best_idx[pb] = int(row_idx)
 
     with table_header_slot:
+        mode_tag = " (virtual screen — all PDB 2nd-shell sites)" if screen_mode == "virtual" else ""
         if is_site_mode:
-            st.subheader(f"Alterable 2nd-shell residue sites for {mut_a_label}")
+            st.subheader(f"Alterable 2nd-shell residue sites for {mut_a_label}{mode_tag}")
         else:
-            st.subheader(f"Top-{top_k} predicted 2nd-shell mutations for {mut_a_label}")
+            st.subheader(f"Top-{top_k} predicted 2nd-shell mutations for {mut_a_label}{mode_tag}")
 
     with table_export_slot:
         with st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="bottom"):
             dl_df = top_sites_df if is_site_mode else top_df
-            dl_suffix = "sites" if is_site_mode else f"top{top_k}_rescues"
+            dl_suffix = (
+                f"{'virtual_' if screen_mode == 'virtual' else ''}"
+                f"{'sites' if is_site_mode else f'top{top_k}_rescues'}"
+            )
             st.download_button(
                 "Export CSV",
                 data=dl_df.to_csv(index=False).encode("utf-8"),
@@ -647,27 +901,49 @@ def render_candidates_and_viewer(
             )
 
     with table_body_slot:
+        theme_type = getattr(getattr(st.context, "theme", None), "type", None) or "dark"
+
+        def _style_status_cell(val: object) -> str:
+            s = str(val)
+            if theme_type == "light":
+                palette = {
+                    "Measured": "background-color: rgba(22, 163, 74, 0.16); color: #166534; font-weight: 600;",
+                    "Novel pair": "background-color: rgba(2, 132, 199, 0.15); color: #075985; font-weight: 600;",
+                    "Novel site": "background-color: rgba(147, 51, 234, 0.15); color: #6B21A8; font-weight: 600;",
+                    "ESM-2 est.": "background-color: rgba(147, 51, 234, 0.12); color: #6B21A8; font-weight: 600;",
+                }
+            else:
+                palette = {
+                    "Measured": "background-color: rgba(34, 197, 94, 0.22); color: #86EFAC; font-weight: 600;",
+                    "Novel pair": "background-color: rgba(56, 189, 248, 0.22); color: #7DD3FC; font-weight: 600;",
+                    "Novel site": "background-color: rgba(192, 132, 252, 0.24); color: #D8B4FE; font-weight: 600;",
+                    "ESM-2 est.": "background-color: rgba(192, 132, 252, 0.18); color: #D8B4FE; font-weight: 600;",
+                }
+            return palette.get(s, "")
+
         if is_site_mode:
             st.caption(
                 "One row per unique 2nd-shell position (no duplicate AAs). Select one row to focus in 3D, "
                 "or select multiple rows to compare gold distance lines simultaneously."
             )
-            site_disp = top_sites_df[
-                [
-                    "site_rank",
-                    "site_label",
-                    "best_mut",
-                    "best_gain_vs_ya",
-                    "best_pred_delta_epi",
-                    "adv_ratio_label",
-                    "top_beneficial_aas",
-                    "cb_dist_A",
-                    "n_true_rescues",
-                ]
-            ].rename(
+            site_cols = [
+                "site_rank",
+                "site_label",
+                "best_mut",
+                "best_gain_vs_ya",
+                "best_pred_delta_epi",
+                *(["site_status", "novel_ratio_label"] if screen_mode == "virtual" else []),
+                "adv_ratio_label",
+                "top_beneficial_aas",
+                "cb_dist_A",
+                "n_true_rescues",
+            ]
+            site_disp = top_sites_df[site_cols].rename(
                 columns={
                     "site_rank": "Rank",
                     "site_label": "Site",
+                    "site_status": "Best Mut Status",
+                    "novel_ratio_label": "Virtual Muts",
                     "best_mut": "Best Mut",
                     "best_gain_vs_ya": "Best Gain",
                     "best_pred_delta_epi": "Best Δ_epi",
@@ -677,14 +953,20 @@ def render_candidates_and_viewer(
                     "n_true_rescues": "True Rescues",
                 }
             )
-            theme_type = getattr(getattr(st.context, "theme", None), "type", None) or "dark"
             primary_bg = (
                 "rgba(37, 99, 235, 0.08)" if theme_type == "light" else "rgba(59, 130, 246, 0.14)"
             )
+            highlight_cols = (
+                ["Rank", "Site", "Best Mut", "Best Δ_epi"]
+                if rank_by == "pred_delta_epi"
+                else ["Rank", "Site", "Best Mut", "Best Gain"]
+            )
             site_styled = site_disp.style.set_properties(
-                subset=["Rank", "Site", "Best Mut", "Best Gain"],
+                subset=highlight_cols,
                 **{"background-color": primary_bg},
             )
+            if "Best Mut Status" in site_disp.columns:
+                site_styled = site_styled.map(_style_status_cell, subset=["Best Mut Status"])
             table_event = st.dataframe(
                 site_styled,
                 key="candidate_table_sites",
@@ -694,7 +976,7 @@ def render_candidates_and_viewer(
                 hide_index=True,
                 alt=(
                     f"Alterable second-shell residue sites for {mut_a_label} in "
-                    f"{DATASET_DISPLAY[dataset_key]}, ranked by predicted fitness gain with advantageous mutation counts"
+                    f"{DATASET_DISPLAY[dataset_key]}, ranked by predicted rescue score with advantageous mutation counts"
                 ),
                 column_config={
                     "Rank": st.column_config.NumberColumn(format="%d", pinned=True),
@@ -702,10 +984,20 @@ def render_candidates_and_viewer(
                     "Best Mut": st.column_config.TextColumn(pinned=True),
                     "Best Gain": st.column_config.NumberColumn(
                         format="%+.3f",
-                        pinned=True,
-                        help="Predicted fitness gain over the deleterious 1st-shell mutant (ŷ_AB − y_A); determines Rank.",
+                        pinned=(rank_by != "pred_delta_epi"),
+                        help="Predicted fitness gain over the deleterious 1st-shell mutant (ŷ_AB − y_A).",
                     ),
-                    "Best Δ_epi": st.column_config.NumberColumn(format="%+.3f"),
+                    "Best Δ_epi": st.column_config.NumberColumn(
+                        format="%+.3f",
+                        pinned=(rank_by == "pred_delta_epi"),
+                        help="Highest model-predicted non-additive epistasis at this site (does not depend on y_B).",
+                    ),
+                    "Best Mut Status": st.column_config.TextColumn(
+                        help="Provenance of the site's top-ranked mutation: Measured (real DMS), Novel pair (virtual double, real y_B), or Novel site (virtual PDB site)."
+                    ),
+                    "Virtual Muts": st.column_config.TextColumn(
+                        help="Number of untested virtual mutations out of all 19 amino acids at this site."
+                    ),
                     "Cβ–Cβ (Å)": st.column_config.NumberColumn(format="%.2f"),
                     "True Rescues": st.column_config.NumberColumn(format="%d"),
                 },
@@ -714,23 +1006,25 @@ def render_candidates_and_viewer(
             st.caption(
                 "Select one row to focus in 3D, or select multiple rows to compare gold distance lines simultaneously."
             )
-            display_df = top_df[
-                [
-                    "rank",
-                    "rescue_mut",
-                    "pred_delta_epi",
-                    "pred_y_ab",
-                    "y_add",
-                    "cb_dist_A",
-                    "dist_site_b_A",
-                    "exp_delta_epi",
-                    "exp_y_ab",
-                    "exp_is_rescue",
-                ]
-            ].rename(
+            mut_cols = [
+                "rank",
+                "rescue_mut",
+                *(["pair_status", "y_b_source"] if screen_mode == "virtual" else []),
+                "pred_delta_epi",
+                "pred_y_ab",
+                "y_add",
+                "cb_dist_A",
+                "dist_site_b_A",
+                "exp_delta_epi",
+                "exp_y_ab",
+                "exp_is_rescue",
+            ]
+            display_df = top_df[mut_cols].rename(
                 columns={
                     "rank": "Rank",
                     "rescue_mut": "2nd-Shell Mut",
+                    "pair_status": "Status",
+                    "y_b_source": "y_B Source",
                     "pred_delta_epi": "Pred Δ_epi",
                     "pred_y_ab": "Pred ŷ_AB",
                     "y_add": "Additive y",
@@ -741,9 +1035,18 @@ def render_candidates_and_viewer(
                     "exp_is_rescue": "True Rescue",
                 }
             )
-            display_df["True Rescue"] = display_df["True Rescue"].map({1: "YES", 0: "no"})
+            is_measured = top_df["exp_y_ab"].notna()
+            display_df["True Rescue"] = [
+                ("YES" if int(r) == 1 else "no") if bool(m) else "—"
+                for r, m in zip(top_df["exp_is_rescue"], is_measured)
+            ]
+            mut_render_obj: Any = display_df
+            if screen_mode == "virtual":
+                style_cols = [c for c in ["Status", "y_B Source"] if c in display_df.columns]
+                if style_cols:
+                    mut_render_obj = display_df.style.map(_style_status_cell, subset=style_cols)
             table_event = st.dataframe(
-                display_df,
+                mut_render_obj,
                 key="candidate_table",
                 on_select="rerun",
                 selection_mode="multi-row",
@@ -754,7 +1057,8 @@ def render_candidates_and_viewer(
                     f"{mut_a_label} in {DATASET_DISPLAY[dataset_key]}"
                 ),
                 column_config={
-                    "Rank": st.column_config.NumberColumn("Rank", format="%d"),
+                    "Rank": st.column_config.NumberColumn("Rank", format="%d", pinned=True),
+                    "2nd-Shell Mut": st.column_config.TextColumn("2nd-Shell Mut", pinned=True),
                     "Pred Δ_epi": st.column_config.NumberColumn("Pred Δ_epi", format="%+.3f"),
                     "Pred ŷ_AB": st.column_config.NumberColumn("Pred ŷ_AB", format="%+.3f"),
                     "Additive y": st.column_config.NumberColumn("Additive y", format="%+.3f"),
@@ -777,8 +1081,17 @@ def render_candidates_and_viewer(
                 st.session_state["compared_cand_indices"] = []
 
     # Card 2 (Full-width): Focused 2nd-shell selector + 3D viewer controls & canvas
-    color_options = ["rank", "epistasis", "substrate"] if protein == "ctxm14" else ["rank", "epistasis"]
-    color_labels = {"rank": "Rank", "epistasis": "Pred Δ_epi", "substrate": "Substrate"}
+    color_options = ["rank", "epistasis"]
+    if screen_mode == "virtual":
+        color_options.append("source")
+    if protein == "ctxm14":
+        color_options.append("substrate")
+    color_labels = {
+        "rank": "Rank",
+        "epistasis": "Pred Δ_epi",
+        "source": "Real vs. Virtual",
+        "substrate": "Substrate",
+    }
     if (
         "viewer_color_mode" in st.session_state
         and st.session_state["viewer_color_mode"] not in color_options
@@ -876,7 +1189,10 @@ def render_candidates_and_viewer(
         meta = load_protein_meta()[protein]
         pdb_path = get_viewer_pdb_path(dataset_key)
         lig_cfg = CTXM14_LIGAND_VIEWER_CFG.get(dataset_key)
-        first_shells, second_shells = get_dataset_shell_positions(dataset_key)
+        first_shells, second_shells = get_dataset_shell_positions(
+            dataset_key,
+            include_full_pdb_2nd=(screen_mode == "virtual"),
+        )
         first_shell_summaries = cached_first_shell_sites(dataset_key)
 
         if is_site_mode:
@@ -910,6 +1226,8 @@ def render_candidates_and_viewer(
                 show_all_shells=show_all_shells,
                 spin_enabled=spin_enabled,
                 recenter_seq=int(st.session_state["recenter_seq"]),
+                rank_by=rank_by,
+                screen_mode=screen_mode,
             )
         else:
             insp = top_df.iloc[focused_idx]
@@ -939,6 +1257,8 @@ def render_candidates_and_viewer(
                 show_all_shells=show_all_shells,
                 spin_enabled=spin_enabled,
                 recenter_seq=int(st.session_state["recenter_seq"]),
+                rank_by=rank_by,
+                screen_mode=screen_mode,
             )
 
         render_persistent_mol3d_viewer(
@@ -951,8 +1271,18 @@ def render_candidates_and_viewer(
         pdb_name = pdb_path.name
         n_first_sites = len(payload["first_shell_sites"])
         n_unique_sites = len(payload["second_shell_sites"])
+        rank_note = (
+            "**Bright green** = focused | **Gold** = compared | **Emerald** = Real DMS | "
+            "**Sky blue** = Novel pair (real y_B) | **Violet** = Novel site (ESM-2 y_B) | **Slate** = neutral"
+            if screen_mode == "virtual"
+            else "**Bright green** = focused 2nd-shell | **Gold** = compared | **Mint/teal** = beneficial 2nd-shell | **Slate** = neutral"
+        )
         mode_note = {
-            "rank": "**Bright green** = focused 2nd-shell | **Gold** = compared | **Mint/teal** = beneficial 2nd-shell | **Slate** = neutral",
+            "rank": rank_note,
+            "source": (
+                "**Emerald** = Measured (Real DMS) | **Sky blue** = Novel pair (real y_B) | "
+                "**Violet** = Novel site (ESM-2 est. y_B)"
+            ),
             "epistasis": (
                 f"**Color ramp (indigo → teal → emerald → gold)** = best Pred Δ_epi "
                 f"({payload['epi_range'][0]:+.2f} to {payload['epi_range'][1]:+.2f})"
@@ -969,7 +1299,7 @@ def render_candidates_and_viewer(
         st.caption(
             f"PDB `{pdb_name}` ({n_first_sites} 1st-shell & {n_unique_sites} 2nd-shell sites) | "
             f"**Red** = active 1st-shell `{mut_a_label}` | **Coral** = all other 1st-shell AAs (hover for deleterious muts, click to switch query) | "
-            f"{mode_note} (`★` = true rescue) | {context_note}"
+            f"{mode_note} (`★` = true rescue, `◇` = virtual) | {context_note}"
         )
 
     # Fragment-synced Deep-Dive Analytics row (tracks focused 2nd-shell position immediately)
@@ -979,16 +1309,25 @@ def render_candidates_and_viewer(
         with col_aa:
             with st.container(border=True):
                 st.subheader(f"Amino-acid substitution profile at 2nd-shell site {focused_wt_b}{focused_pos_b}")
-                st.caption(
-                    f"All tested mutations at {focused_wt_b}{focused_pos_b} paired with {mut_a_label}, sorted by predicted Δ_epi."
-                )
                 aa_opt, aa_df = build_position_aa_profile_option(ranked_df, pos_b=focused_pos_b)
+                if screen_mode == "virtual":
+                    n_meas_site = int(aa_df["Exp Δ_epi"].notna().sum())
+                    st.caption(
+                        f"All {len(aa_df)} amino-acid substitutions at {focused_wt_b}{focused_pos_b} paired with "
+                        f"{mut_a_label} ({n_meas_site} experimentally measured, {len(aa_df) - n_meas_site} novel), "
+                        "sorted by predicted Δ_epi."
+                    )
+                else:
+                    st.caption(
+                        f"All tested mutations at {focused_wt_b}{focused_pos_b} paired with {mut_a_label}, "
+                        "sorted by predicted Δ_epi."
+                    )
                 st.echarts_chart(
                     aa_opt,
                     height=310,
                     key="aa_profile_chart",
                     alt=(
-                        f"Predicted versus experimental epistasis across amino-acid substitutions "
+                        f"Predicted epistasis across amino-acid substitutions "
                         f"at second-shell site {focused_wt_b}{focused_pos_b} paired with {mut_a_label}"
                     ),
                 )
@@ -996,20 +1335,33 @@ def render_candidates_and_viewer(
         with col_cmp:
             with st.container(border=True):
                 st.subheader(f"Model agreement: PyTorch vs. LightGBM vs. Additive ({mut_a_label})")
-                cmp_all = cached_model_agreement(dataset_key, pos_a=pos_a, mut_a=mut_a)
+                cmp_all = cached_model_agreement(
+                    dataset_key,
+                    pos_a=pos_a,
+                    mut_a=mut_a,
+                    screen_mode=screen_mode,
+                    rank_by=rank_by,
+                    only_untested=only_untested,
+                )
                 if not cmp_all.empty:
                     cmp_top = cmp_all.head(min(10, top_k))
                     lifted = cmp_all[(cmp_all["exp_is_rescue"] == 1) & (cmp_all["pytorch_gain_vs_add"] > 0)]
-                    st.caption(
-                        f"Top-{len(cmp_top)} predicted fitness comparison; learned epistasis lifts "
-                        f"{len(lifted)} true rescue(s) above the additive baseline rank."
-                    )
+                    if screen_mode == "virtual":
+                        st.caption(
+                            f"Top-{len(cmp_top)} model agreement across the full PDB 2nd-shell virtual screen "
+                            f"(sorted by {'Pred Δ_epi' if rank_by == 'pred_delta_epi' else 'Pred ŷ_AB'})."
+                        )
+                    else:
+                        st.caption(
+                            f"Top-{len(cmp_top)} predicted fitness comparison; learned epistasis lifts "
+                            f"{len(lifted)} true rescue(s) above the additive baseline rank."
+                        )
                     st.echarts_chart(
-                        build_model_comparison_option(cmp_top),
+                        build_model_comparison_option(cmp_top, rank_by=rank_by),
                         height=310,
                         key="model_cmp_chart",
                         alt=(
-                            f"Comparison of PyTorch, LightGBM, Additive, and experimental double-mutant fitness "
+                            f"Comparison of PyTorch, LightGBM, and Additive predictions "
                             f"for top {len(cmp_top)} second-shell candidates of {mut_a_label}"
                         ),
                     )
@@ -1037,7 +1389,10 @@ def render_candidates_and_viewer(
                                     "exp_is_rescue": "True Rescue",
                                 }
                             )
-                            cmp_disp["True Rescue"] = cmp_disp["True Rescue"].map({1: "YES", 0: "no"})
+                            cmp_disp["True Rescue"] = [
+                                ("YES" if int(r) == 1 else "no") if bool(m) else "—"
+                                for r, m in zip(cmp_top["exp_is_rescue"], cmp_top["exp_y_ab"].notna())
+                            ]
                             st.dataframe(
                                 cmp_disp,
                                 hide_index=True,
@@ -1387,7 +1742,58 @@ def main() -> None:
             key="model",
             bind="query-params",
         )
-        only_rescued = st.checkbox(
+        screen_mode_raw = st.segmented_control(
+            "2nd-shell candidate pool",
+            options=["dms", "virtual"],
+            default="dms",
+            format_func=lambda m: {
+                "dms": "Measured DMS",
+                "virtual": "Virtual screen (all 19 AAs)",
+            }[m],
+            key="screen_mode",
+            bind="query-params",
+            help=(
+                "Measured DMS ranks pairs tested in the experimental dataset. "
+                "Virtual screen scores ALL 2nd-shell PDB positions x all 19 amino acids, "
+                "including novel untested pairs and sites."
+            ),
+        )
+        screen_mode = screen_mode_raw or "dms"
+
+        if screen_mode == "virtual":
+            rank_by_raw = st.segmented_control(
+                "Rank virtual candidates by",
+                options=["pred_y_ab", "pred_delta_epi"],
+                default="pred_y_ab",
+                format_func=lambda r: {
+                    "pred_y_ab": "Pred ŷ_AB",
+                    "pred_delta_epi": "Pred Δ_epi",
+                }[r],
+                key="rank_by",
+                bind="query-params",
+                help=(
+                    "Pred ŷ_AB combines predicted epistasis with single-mutant y_B (measured where available, "
+                    "ESM-2 LLR-calibrated proxy at unmeasured PDB sites). Pred Δ_epi ranks purely by learned "
+                    "pairwise epistasis without relying on estimated y_B."
+                ),
+            )
+            rank_by = rank_by_raw or "pred_y_ab"
+            only_untested = st.toggle(
+                "Show novel untested pairs only",
+                value=False,
+                key="only_untested",
+                bind="query-params",
+            )
+            st.caption(
+                "Virtual screen uses frozen ESM-2 delta embeddings + WT PDB 3D geometry for every "
+                "2nd-shell residue (5–9 Å). Measured single-mutant y_B is used where available "
+                "(100% of GB1, 99.8% of KRAS); unmeasured sites are tagged `Novel site`."
+            )
+        else:
+            rank_by = "pred_y_ab"
+            only_untested = False
+
+        only_rescued = st.toggle(
             "Only show 1st-shell mutants with known 2nd-shell rescues",
             value=True,
             key="only_rescued",
@@ -1488,7 +1894,15 @@ def main() -> None:
             mut_a = str(selected_opt["mut_a"])
             mut_a_label = str(selected_opt["label"])
 
-            ranked = cached_rank_second_shell_rescues(dataset_key, model_key, pos_a=pos_a, mut_a=mut_a)
+            ranked = cached_rank_second_shell_rescues(
+                dataset_key,
+                model_key,
+                pos_a=pos_a,
+                mut_a=mut_a,
+                screen_mode=screen_mode,
+                rank_by=rank_by,
+                only_untested=only_untested,
+            )
             if ranked.empty:
                 with kpi_slot:
                     st.warning(f"No 2nd-shell partner candidates found for {mut_a_label} in {dataset_key}.")
@@ -1502,22 +1916,47 @@ def main() -> None:
             with kpi_slot:
                 with st.container(border=True):
                     c1, c2, c3, c4 = st.columns(4)
-                    c1.metric("1st-shell mutant", mut_a_label, f"y_A = {float(top1['y_a']):.2f} (log10)")
-                    c2.metric(
-                        "1st-shell dist. to active site / Fc",
-                        f"{float(top1['dist_site_a_A']):.2f} Å",
-                        "1st shell (<5 Å)",
-                    )
-                    c3.metric(
-                        "Top-1 predicted 2nd-shell rescue",
-                        str(top1["rescue_mut"]),
-                        f"Δ̂_epi = {float(top1['pred_delta_epi']):+.2f} | ŷ_AB = {float(top1['pred_y_ab']):+.2f}",
-                    )
-                    c4.metric(
-                        f"Experimental rescues in Top-{top_k}",
-                        f"{n_true_in_k} / {n_true_total}",
-                        f"Hit@{top_k}: {'YES' if n_true_in_k > 0 else 'NO'}" if n_true_total > 0 else "0 true rescues",
-                    )
+                    c1.metric("1st-shell mutant", mut_a_label, f"y_A = {float(selected_opt['y_a']):.2f} (log10)")
+                    if screen_mode == "virtual":
+                        n_sites_scanned = int(ranked["pos_b"].nunique())
+                        n_novel_total = int((ranked["pair_status"] != "Measured").sum())
+                        n_novel_in_k = int((top_df["pair_status"] != "Measured").sum())
+                        n_meas_in_k = len(top_df) - n_novel_in_k
+                        c2.metric(
+                            "Virtual 2nd-shell search space",
+                            f"{n_sites_scanned} sites ({len(ranked)} muts)",
+                            f"{n_novel_total} novel untested",
+                        )
+                        c3.metric(
+                            "Top-1 predicted 2nd-shell rescue",
+                            str(top1["rescue_mut"]),
+                            f"Δ̂_epi = {float(top1['pred_delta_epi']):+.2f} | {top1['pair_status']}",
+                        )
+                        c4.metric(
+                            f"Novel vs. measured in Top-{top_k}",
+                            f"{n_novel_in_k} novel / {n_meas_in_k} meas.",
+                            (
+                                f"{n_true_in_k} verified rescue(s) in Top-{top_k}"
+                                if n_true_in_k > 0
+                                else "Ranked by " + ("Pred Δ_epi" if rank_by == "pred_delta_epi" else "Pred ŷ_AB")
+                            ),
+                        )
+                    else:
+                        c2.metric(
+                            "1st-shell dist. to active site / Fc",
+                            f"{float(top1['dist_site_a_A']):.2f} Å",
+                            "1st shell (<5 Å)",
+                        )
+                        c3.metric(
+                            "Top-1 predicted 2nd-shell rescue",
+                            str(top1["rescue_mut"]),
+                            f"Δ̂_epi = {float(top1['pred_delta_epi']):+.2f} | ŷ_AB = {float(top1['pred_y_ab']):+.2f}",
+                        )
+                        c4.metric(
+                            f"Experimental rescues in Top-{top_k}",
+                            f"{n_true_in_k} / {n_true_total}",
+                            f"Hit@{top_k}: {'YES' if n_true_in_k > 0 else 'NO'}" if n_true_total > 0 else "0 true rescues",
+                        )
 
             comp_df = (
                 cached_ctxm14_substrate_comparison(pos_a, mut_a, model_key)
@@ -1544,6 +1983,9 @@ def main() -> None:
                 viewer_body_slot=viewer_body_slot,
                 charts_slot=charts_slot,
                 substrate_class_by_pos=substrate_class_by_pos,
+                screen_mode=screen_mode,
+                rank_by=rank_by,
+                only_untested=only_untested,
             )
 
             if DATASET_TO_PROTEIN[dataset_key] == "ctxm14" and not comp_df.empty:

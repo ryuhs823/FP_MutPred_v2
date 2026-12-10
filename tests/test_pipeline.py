@@ -627,6 +627,86 @@ def test_floor_span_zero_leakage_and_monotonic_global_epistasis(tmp_path: Path) 
     assert np.allclose(l1.y_ab_pred, l2.y_ab_pred, atol=1e-5)
 
 
+def test_virtual_2nd_shell_screen_pipeline_and_apptest() -> None:
+    """Verify full PDB 2nd-shell x 19 AA virtual screen across all 5 datasets + AppTest UI."""
+    if not (Path("data/cache/ctxm14_virtual_2nd_shell.pt")).exists():
+        pytest.skip("Virtual 2nd-shell caches not built yet")
+    if not (Path("results/checkpoints/ctxm14_amp_pytorch_seq_plus_3d.pt")).exists():
+        pytest.skip("Saved checkpoints not present yet")
+
+    import app.demo as demo
+    from app.charts import build_model_comparison_option, build_position_aa_profile_option
+    from app.mol3d_viewer import summarize_second_shell_sites
+    from streamlit.testing.v1 import AppTest
+
+    expected = {
+        ("ctxm14_amp", 105, "W"): (43, 817, True),
+        ("ctxm14_ctx", 105, "W"): (43, 817, True),
+        ("trpb", 228, "G"): (47, 893, True),
+        ("gb1", 39, "A"): (21, 399, False),
+        ("kras_raf1", 37, "G"): (28, 532, True),
+    }
+
+    for (ds_key, pos_a, mut_a), (exp_sites, exp_muts, has_novel_sites) in expected.items():
+        ranked_pt = demo.cached_rank_second_shell_rescues(
+            ds_key, "pytorch_seq_plus_3d", pos_a=pos_a, mut_a=mut_a, screen_mode="virtual"
+        )
+        assert len(ranked_pt) == exp_muts, f"{ds_key}: expected {exp_muts} virtual muts, got {len(ranked_pt)}"
+        assert ranked_pt["pos_b"].nunique() == exp_sites
+        assert np.isfinite(ranked_pt["pred_delta_epi"]).all()
+        assert np.isfinite(ranked_pt["pred_y_ab"]).all()
+        assert (ranked_pt["pair_status"] != "Measured").any()
+        if has_novel_sites:
+            assert (ranked_pt["pair_status"] == "Novel site").any()
+        else:
+            # GB1 has 100% measured single-mutant y_B across all 21 2nd-shell positions
+            assert (ranked_pt["y_b_source"] == "Measured").all()
+
+        # Verify LightGBM checkpoint also scores full virtual pool cleanly
+        ranked_lgb = demo.cached_rank_second_shell_rescues(
+            ds_key,
+            "lightgbm",
+            pos_a=pos_a,
+            mut_a=mut_a,
+            screen_mode="virtual",
+            rank_by="pred_delta_epi",
+            only_untested=True,
+        )
+        assert not ranked_lgb.empty
+        assert (ranked_lgb["pair_status"] != "Measured").all()
+        assert np.isfinite(ranked_lgb["pred_delta_epi"]).all()
+
+        # Verify site summary & ECharts builders handle novel NaN experimental rows cleanly
+        sites = summarize_second_shell_sites(ranked_pt, rank_by="pred_delta_epi")
+        assert len(sites) == exp_sites
+        novel_pos = int(ranked_pt.loc[ranked_pt["pair_status"] != "Measured", "pos_b"].iloc[0])
+        opt_aa, df_aa = build_position_aa_profile_option(ranked_pt, pos_b=novel_pos)
+        assert len(df_aa) == 19
+        assert len(opt_aa["series"]) >= 1
+
+        cmp_df = demo.cached_model_agreement(
+            ds_key, pos_a=pos_a, mut_a=mut_a, screen_mode="virtual", rank_by="pred_delta_epi"
+        )
+        opt_cmp = build_model_comparison_option(cmp_df.head(10), rank_by="pred_delta_epi")
+        assert len(opt_cmp["series"]) >= 2
+
+    # End-to-end AppTest switching to Virtual screen mode, Real vs. Virtual coloring, Pred Δ_epi ranking, and novel-only toggle
+    demo_path = Path(__file__).resolve().parents[1] / "app" / "demo.py"
+    at = AppTest.from_file(demo_path, default_timeout=30).run()
+    assert not at.exception
+    at.segmented_control(key="screen_mode").set_value("virtual").run()
+    assert not at.exception, f"Error switching to virtual screen mode: {at.exception}"
+    at.segmented_control(key="viewer_color_mode").set_value("source").run()
+    assert not at.exception, f"Error switching viewer_color_mode to source: {at.exception}"
+    at.segmented_control(key="rank_by").set_value("pred_delta_epi").run()
+    assert not at.exception, f"Error switching rank_by to pred_delta_epi: {at.exception}"
+    at.toggle(key="only_untested").set_value(True).run()
+    assert not at.exception, f"Error toggling only_untested: {at.exception}"
+    at.segmented_control(key="table_view_mode").set_value("all_muts").run()
+    assert not at.exception, f"Error switching table_view_mode to all_muts in virtual mode: {at.exception}"
+
+
+
 
 
 

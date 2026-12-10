@@ -149,33 +149,102 @@ def build_ctxm14_substrate_echarts(
     return option, plot_df
 
 
+SOURCE_COLORS: Dict[str, str] = {
+    "Measured": "#22C55E",
+    "Novel pair": "#38BDF8",
+    "Novel site": "#C084FC",
+}
+
+
 def build_position_aa_profile_option(
     ranked_df: pd.DataFrame,
     *,
     pos_b: int,
 ) -> Tuple[Dict[str, Any], pd.DataFrame]:
-    """Build grouped bar ECharts option for all tested AA substitutions at a 2nd-shell position."""
+    """Build grouped bar ECharts option for all AA substitutions at a 2nd-shell position.
+
+    When virtual candidates (``Novel pair`` / ``Novel site``) are present, color-codes
+    predicted bars distinctly from measured DMS bars using matching legend entries.
+    """
     sub = ranked_df[ranked_df["pos_b"] == int(pos_b)].copy()
     sub = sub.sort_values("pred_delta_epi", ascending=False, kind="mergesort").reset_index(drop=True)
-    plot_df = pd.DataFrame(
-        {
-            "AA": sub["mut_b"].astype(str) + sub["exp_is_rescue"].map({1: " ★", 0: ""}),
-            "Mutation": sub["rescue_mut"].astype(str),
-            "Pred Δ_epi": sub["pred_delta_epi"].round(3),
-            "Exp Δ_epi": sub["exp_delta_epi"].round(3),
-            "Pred ŷ_AB": sub["pred_y_ab"].round(3),
-            "Exp y_AB": sub["exp_y_ab"].round(3),
+    has_exp = bool(sub["exp_delta_epi"].notna().any())
+    has_status = "pair_status" in sub.columns
+    statuses = sub["pair_status"].astype(str) if has_status else pd.Series(["Measured"] * len(sub))
+    has_virtual = bool((statuses != "Measured").any())
+
+    aa_labels = [
+        f"{aa} ★" if int(r) == 1 else (f"{aa} ◇" if (has_virtual and st != "Measured") else str(aa))
+        for aa, r, st in zip(sub["mut_b"].astype(str), sub["exp_is_rescue"], statuses)
+    ]
+
+    pred_vals = sub["pred_delta_epi"].round(3)
+    plot_data: Dict[str, Any] = {
+        "AA": aa_labels,
+        "Mutation": sub["rescue_mut"].astype(str),
+        "Source": statuses.tolist(),
+        "Pred Δ_epi": pred_vals,
+        "Exp Δ_epi": sub["exp_delta_epi"].round(3),
+        "Pred ŷ_AB": sub["pred_y_ab"].round(3),
+        "Exp y_AB": sub["exp_y_ab"].round(3),
+    }
+
+    series: List[Dict[str, Any]] = []
+    if has_virtual:
+        for src_key, series_label in [
+            ("Measured", "Pred Δ_epi (Real DMS)"),
+            ("Novel pair", "Pred Δ_epi (Novel pair)"),
+            ("Novel site", "Pred Δ_epi (Novel site)"),
+        ]:
+            mask = statuses == src_key
+            if not bool(mask.any()):
+                continue
+            plot_data[series_label] = pred_vals.where(mask, other=float("nan"))
+            series.append(
+                {
+                    "type": "bar",
+                    "name": series_label,
+                    "stack": "pred_source",
+                    "itemStyle": {"color": SOURCE_COLORS[src_key]},
+                    "encode": {"x": "AA", "y": series_label},
+                }
+            )
+    else:
+        series.append(
+            {
+                "type": "bar",
+                "name": "Pred Δ_epi",
+                "encode": {"x": "AA", "y": "Pred Δ_epi"},
+            }
+        )
+
+    if has_exp:
+        exp_series: Dict[str, Any] = {
+            "type": "bar",
+            "name": "Exp Δ_epi (Real)" if has_virtual else "Exp Δ_epi",
+            "encode": {"x": "AA", "y": "Exp Δ_epi"},
         }
-    )
+        if has_virtual:
+            exp_series["itemStyle"] = {"color": "#F59E0B"}
+        series.append(exp_series)
+
+    plot_df = pd.DataFrame(plot_data)
+
+    if has_virtual and has_exp:
+        x_name = "Mutant AA (★ = true rescue, ◇ = virtual)"
+    elif has_virtual:
+        x_name = "Mutant AA (◇ = novel virtual screen)"
+    else:
+        x_name = "Mutant AA (★ = true rescue)"
 
     option: Dict[str, Any] = {
         "legend": {"top": 0},
-        "grid": {"left": 52, "right": 16, "top": 34, "bottom": 42},
+        "grid": {"left": 52, "right": 16, "top": 38, "bottom": 42},
         "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}},
         "dataset": {"source": plot_df},
         "xAxis": {
             "type": "category",
-            "name": "Mutant AA (★ = true rescue)",
+            "name": x_name,
             "nameLocation": "middle",
             "nameGap": 26,
             "axisLabel": {"interval": 0},
@@ -184,36 +253,73 @@ def build_position_aa_profile_option(
             "type": "value",
             "name": "Δ_epi (log10)",
         },
-        "series": [
-            {
-                "type": "bar",
-                "name": "Pred Δ_epi",
-                "encode": {"x": "AA", "y": "Pred Δ_epi"},
-            },
-            {
-                "type": "bar",
-                "name": "Exp Δ_epi",
-                "encode": {"x": "AA", "y": "Exp Δ_epi"},
-            },
-        ],
+        "series": series,
     }
     return option, plot_df
 
 
 def build_model_comparison_option(
     cmp_df: pd.DataFrame,
+    *,
+    rank_by: str = "pred_y_ab",
 ) -> Dict[str, Any]:
-    """Build grouped bar ECharts option comparing PyTorch, LightGBM, Additive, and Experimental y_AB."""
+    """Build grouped bar ECharts option comparing PyTorch, LightGBM, Additive, and Experimental scores."""
+    has_status = "pair_status" in cmp_df.columns
+    statuses = cmp_df["pair_status"].astype(str) if has_status else pd.Series(["Measured"] * len(cmp_df))
+    labels = [
+        f"{m} ★"
+        if int(r) == 1
+        else (f"{m} ◇" if st != "Measured" else str(m))
+        for m, r, st in zip(cmp_df["rescue_mut"].astype(str), cmp_df["exp_is_rescue"], statuses)
+    ]
+
+    if rank_by == "pred_delta_epi":
+        has_exp = bool(cmp_df["exp_delta_epi"].notna().any())
+        plot_df = pd.DataFrame(
+            {
+                "Candidate": labels,
+                "PyTorch Δ_epi": cmp_df["pytorch_delta_epi"].round(3),
+                "LightGBM Δ_epi": cmp_df["lightgbm_delta_epi"].round(3),
+                "Exp Δ_epi": cmp_df["exp_delta_epi"].round(3),
+            }
+        )
+        series: List[Dict[str, Any]] = [
+            {"type": "bar", "name": "PyTorch Δ_epi", "encode": {"x": "Candidate", "y": "PyTorch Δ_epi"}},
+            {"type": "bar", "name": "LightGBM Δ_epi", "encode": {"x": "Candidate", "y": "LightGBM Δ_epi"}},
+        ]
+        if has_exp:
+            series.append(
+                {"type": "line", "name": "Exp Δ_epi", "symbolSize": 8, "encode": {"x": "Candidate", "y": "Exp Δ_epi"}}
+            )
+        return {
+            "legend": {"top": 0},
+            "grid": {"left": 52, "right": 16, "top": 38, "bottom": 52},
+            "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}},
+            "dataset": {"source": plot_df},
+            "xAxis": {"type": "category", "axisLabel": {"interval": 0, "rotate": 30}},
+            "yAxis": {"type": "value", "name": "Epistasis Δ_epi (log10)"},
+            "series": series,
+        }
+
+    has_exp = bool(cmp_df["exp_y_ab"].notna().any())
     plot_df = pd.DataFrame(
         {
-            "Candidate": cmp_df["rescue_mut"].astype(str)
-            + cmp_df["exp_is_rescue"].map({1: " ★", 0: ""}),
+            "Candidate": labels,
             "PyTorch ŷ_AB": cmp_df["pytorch_y_ab"].round(3),
             "LightGBM ŷ_AB": cmp_df["lightgbm_y_ab"].round(3),
             "Additive y": cmp_df["y_add"].round(3),
             "Exp y_AB": cmp_df["exp_y_ab"].round(3),
         }
     )
+    series = [
+        {"type": "bar", "name": "PyTorch ŷ_AB", "encode": {"x": "Candidate", "y": "PyTorch ŷ_AB"}},
+        {"type": "bar", "name": "LightGBM ŷ_AB", "encode": {"x": "Candidate", "y": "LightGBM ŷ_AB"}},
+        {"type": "bar", "name": "Additive y", "encode": {"x": "Candidate", "y": "Additive y"}},
+    ]
+    if has_exp:
+        series.append(
+            {"type": "line", "name": "Exp y_AB", "symbolSize": 8, "encode": {"x": "Candidate", "y": "Exp y_AB"}}
+        )
 
     return {
         "legend": {"top": 0},
@@ -225,12 +331,7 @@ def build_model_comparison_option(
             "axisLabel": {"interval": 0, "rotate": 30},
         },
         "yAxis": {"type": "value", "name": "Fitness (log10 rel. WT)"},
-        "series": [
-            {"type": "bar", "name": "PyTorch ŷ_AB", "encode": {"x": "Candidate", "y": "PyTorch ŷ_AB"}},
-            {"type": "bar", "name": "LightGBM ŷ_AB", "encode": {"x": "Candidate", "y": "LightGBM ŷ_AB"}},
-            {"type": "bar", "name": "Additive y", "encode": {"x": "Candidate", "y": "Additive y"}},
-            {"type": "line", "name": "Exp y_AB", "symbolSize": 8, "encode": {"x": "Candidate", "y": "Exp y_AB"}},
-        ],
+        "series": series,
     }
 
 

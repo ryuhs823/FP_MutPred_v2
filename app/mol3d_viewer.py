@@ -28,6 +28,12 @@ _SUBSTRATE_CLASS_COLORS: Dict[str, str] = {
     "Non-rescue": "#90A4AE",
 }
 
+_SOURCE_CLASS_COLORS: Dict[str, str] = {
+    "Measured": "#22C55E",
+    "Novel pair": "#38BDF8",
+    "Novel site": "#C084FC",
+}
+
 _EPI_RAMP_RGB: List[Tuple[int, int, int]] = [
     (59, 82, 139),    # low delta_epi (indigo-slate)
     (33, 145, 140),   # mid-low (teal)
@@ -55,19 +61,25 @@ def _interp_epi_hex(value: float, vmin: float, vmax: float) -> str:
     return f"#{r:02X}{g:02X}{b:02X}"
 
 
-def summarize_second_shell_sites(ranked_df: pd.DataFrame) -> pd.DataFrame:
+def summarize_second_shell_sites(
+    ranked_df: pd.DataFrame,
+    rank_by: str = "pred_y_ab",
+) -> pd.DataFrame:
     """Aggregate all ranked 2nd-shell mutations into one summary row per unique residue position.
 
     Each row reports the best predicted mutation, count of advantageous substitutions
     (positive epistasis ``pred_delta_epi > 0.05`` or predicted fitness gain over ``y_a``),
-    compact preview of beneficial mutant amino acids, and structural distances.
+    compact preview of beneficial mutant amino acids, status (Measured / Novel pair / Novel site),
+    and structural distances.
     """
     if ranked_df.empty:
         return pd.DataFrame()
 
+    sort_col = "pred_delta_epi" if rank_by == "pred_delta_epi" else "pred_y_ab"
+    has_status = "pair_status" in ranked_df.columns
     rows: List[Dict[str, Any]] = []
     for pos_b, grp in ranked_df.groupby("pos_b", sort=False):
-        g = grp.sort_values("pred_y_ab", ascending=False, kind="mergesort").reset_index(drop=True)
+        g = grp.sort_values(sort_col, ascending=False, kind="mergesort").reset_index(drop=True)
         best = g.iloc[0]
         y_a_val = float(best["y_a"])
         gain_series = g["pred_y_ab"] - y_a_val
@@ -81,11 +93,23 @@ def summarize_second_shell_sites(ranked_df: pd.DataFrame) -> pd.DataFrame:
         else:
             adv_preview = "—"
 
+        if has_status:
+            best_status = str(best["pair_status"])
+            n_novel = int((g["pair_status"].astype(str) != "Measured").sum())
+            site_status = best_status
+        else:
+            site_status = "Measured"
+            n_novel = 0
+
+        exp_valid = g["exp_y_ab"].dropna()
+        best_exp_y_ab = float(exp_valid.max()) if len(exp_valid) > 0 else np.nan
+
         rows.append(
             {
                 "pos_b": int(pos_b),
                 "wt_b": str(best["wt_b"]),
                 "site_label": f"{best['wt_b']}{int(pos_b)}",
+                "site_status": site_status,
                 "best_mut": str(best["rescue_mut"]),
                 "best_mut_rank": int(best["rank"]),
                 "best_pred_delta_epi": float(g["pred_delta_epi"].max()),
@@ -95,18 +119,25 @@ def summarize_second_shell_sites(ranked_df: pd.DataFrame) -> pd.DataFrame:
                 "y_a": y_a_val,
                 "n_advantageous": int(adv_mask.sum()),
                 "n_tested": int(len(g)),
+                "n_novel": n_novel,
+                "novel_ratio_label": f"{n_novel} / {int(len(g))}",
                 "adv_ratio_label": f"{int(adv_mask.sum())} / {int(len(g))}",
                 "top_beneficial_aas": adv_preview,
                 "cb_dist_A": float(best["cb_dist_A"]),
                 "dist_site_b_A": float(best["dist_site_b_A"]),
                 "n_true_rescues": int(g["exp_is_rescue"].sum()),
                 "has_true_rescue": int(g["exp_is_rescue"].sum() > 0),
-                "best_exp_y_ab": float(g["exp_y_ab"].max()),
+                "best_exp_y_ab": best_exp_y_ab,
             }
         )
 
+    primary_sort = (
+        ["best_pred_delta_epi", "best_pred_y_ab", "n_advantageous"]
+        if rank_by == "pred_delta_epi"
+        else ["best_pred_y_ab", "n_advantageous", "best_pred_delta_epi"]
+    )
     out = pd.DataFrame(rows).sort_values(
-        ["best_pred_y_ab", "n_advantageous", "best_pred_delta_epi"],
+        primary_sort,
         ascending=[False, False, False],
         kind="mergesort",
     ).reset_index(drop=True)
@@ -257,9 +288,12 @@ def build_viewer_payload(
     show_all_shells: bool = False,
     spin_enabled: bool = False,
     recenter_seq: int = 0,
+    rank_by: str = "pred_y_ab",
+    screen_mode: str = "dms",
 ) -> Dict[str, Any]:
     """Build JSON payload describing the 1st-shell site, all alterable 2nd-shell sites, and rich hover mutations."""
     protein = DATASET_TO_PROTEIN[dataset_key]
+    sort_col = "pred_delta_epi" if rank_by == "pred_delta_epi" else "pred_y_ab"
     chain_id = str(meta["chain_id"])
     partner_chain_id = str(meta["partner_chain_id"]) if protein in {"gb1", "kras"} else None
     dms_to_pdb: Dict[int, int] = meta["dms_to_pdb_resnum"]
@@ -288,7 +322,7 @@ def build_viewer_payload(
         focused_pos_b = int(focused_pos_b_override)
         sub_focus = source_df[source_df["pos_b"] == focused_pos_b]
         if not sub_focus.empty:
-            insp = sub_focus.sort_values("pred_y_ab", ascending=False, kind="mergesort").iloc[0]
+            insp = sub_focus.sort_values(sort_col, ascending=False, kind="mergesort").iloc[0]
     else:
         focused_pos_b = int(insp["pos_b"])
 
@@ -314,7 +348,7 @@ def build_viewer_payload(
             sub_c = source_df[source_df["pos_b"] == cpb]
             if sub_c.empty:
                 continue
-            crow = sub_c.sort_values("pred_y_ab", ascending=False, kind="mergesort").iloc[0]
+            crow = sub_c.sort_values(sort_col, ascending=False, kind="mergesort").iloc[0]
             pdb_cpb = int(dms_to_pdb[cpb])
             if pdb_cpb not in coords:
                 continue
@@ -360,13 +394,14 @@ def build_viewer_payload(
             )
 
     # Build rich per-site payloads including advantageous mutation lists for 3D hover tooltips
+    has_status_col = "pair_status" in source_df.columns
     second_shell_sites: List[Dict[str, Any]] = []
     for site_idx, pb in enumerate(ordered_positions, start=1):
         pdb_pb = int(dms_to_pdb[pb])
         if pdb_pb not in coords:
             continue
         grp = source_df[source_df["pos_b"] == pb].sort_values(
-            "pred_y_ab", ascending=False, kind="mergesort"
+            sort_col, ascending=False, kind="mergesort"
         ).reset_index(drop=True)
         if grp.empty:
             continue
@@ -378,12 +413,20 @@ def build_viewer_payload(
         n_tested = int(len(grp))
         n_res = int(grp["exp_is_rescue"].sum())
 
+        if has_status_col:
+            site_status = str(best_row["pair_status"])
+            n_novel = int((grp["pair_status"].astype(str) != "Measured").sum())
+        else:
+            site_status = "Measured"
+            n_novel = 0
+
         # Prioritize advantageous mutations in hover table; fall back to top 4 overall if none pass threshold
         hover_src = grp[adv_mask] if n_adv > 0 else grp.head(4)
         hover_muts: List[Dict[str, Any]] = []
         for _, mrow in hover_src.head(7).iterrows():
             m_gain = float(mrow["pred_y_ab"]) - float(mrow["y_a"])
             m_epi = float(mrow["pred_delta_epi"])
+            m_status = str(mrow["pair_status"]) if has_status_col else "Measured"
             hover_muts.append(
                 {
                     "mut": str(mrow["rescue_mut"]),
@@ -393,6 +436,7 @@ def build_viewer_payload(
                     "pred_y_ab": round(float(mrow["pred_y_ab"]), 3),
                     "fitness_gain": round(m_gain, 3),
                     "exp_is_rescue": int(mrow["exp_is_rescue"]) == 1,
+                    "pair_status": m_status,
                     "is_advantageous": bool(
                         m_epi > ADVANTAGE_EPI_THRESHOLD or m_gain > ADVANTAGE_GAIN_THRESHOLD
                     ),
@@ -401,7 +445,7 @@ def build_viewer_payload(
 
         sub_cls = substrate_class_by_pos.get(pb, "Non-rescue") if substrate_class_by_pos else None
         top_muts = [str(m) for m in grp["rescue_mut"].tolist()[:6]]
-        star = " ★" if n_res > 0 else ""
+        star = " ★" if n_res > 0 else (" ◇" if (screen_mode == "virtual" and site_status != "Measured") else "")
         if n_adv > 0:
             short_label = f"{best_row['wt_b']}{pb} (+{n_adv} adv){star}"
         else:
@@ -413,12 +457,14 @@ def build_viewer_payload(
                 "pos_b": pb,
                 "pdb_res": pdb_pb,
                 "wt_b": str(best_row["wt_b"]),
+                "site_status": site_status,
                 "best_rank": int(best_row["rank"]),
                 "best_mut": str(best_row["rescue_mut"]),
                 "top_muts": top_muts,
                 "hover_muts": hover_muts,
                 "n_advantageous": n_adv,
                 "n_tested": n_tested,
+                "n_novel": n_novel,
                 "n_true_rescues": n_res,
                 "best_pred_delta_epi": float(grp["pred_delta_epi"].max()),
                 "best_pred_y_ab": float(best_row["pred_y_ab"]),
@@ -442,12 +488,21 @@ def build_viewer_payload(
         site["epi_color"] = _interp_epi_hex(float(site["best_pred_delta_epi"]), epi_min, epi_max)
         sub_cls = site.get("substrate_class") or "Non-rescue"
         site["substrate_color"] = _SUBSTRATE_CLASS_COLORS.get(sub_cls, "#90A4AE")
+        src_cls = str(site.get("site_status") or "Measured")
+        site["source_color"] = _SOURCE_CLASS_COLORS.get(src_cls, "#90A4AE")
         if effective_color_mode == "epistasis":
             site["display_color"] = site["epi_color"]
         elif effective_color_mode == "substrate":
             site["display_color"] = site["substrate_color"]
+        elif effective_color_mode == "source":
+            site["display_color"] = site["source_color"]
         else:
-            if site["has_true_rescue"]:
+            if screen_mode == "virtual":
+                if site["n_advantageous"] > 0 or site["has_true_rescue"]:
+                    site["display_color"] = site["source_color"]
+                else:
+                    site["display_color"] = "#78909C"
+            elif site["has_true_rescue"]:
                 site["display_color"] = "#81C784"
             elif site["n_advantageous"] > 0:
                 site["display_color"] = "#4DB6AC"
@@ -757,6 +812,39 @@ _VIEWER_CSS = """
   border-color: rgba(251, 191, 36, 0.45);
   background: rgba(66, 32, 6, 0.32);
 }
+.fp-mol-viewer-shell .fp-mol-mut-chip.fp-chip-novel-pair {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(12, 74, 110, 0.30);
+}
+.fp-mol-viewer-shell .fp-mol-mut-chip.fp-chip-novel-site {
+  border-color: rgba(192, 132, 252, 0.45);
+  background: rgba(88, 28, 135, 0.30);
+}
+.fp-mol-viewer-shell .fp-src-pill {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  margin-left: 5px;
+  vertical-align: middle;
+}
+.fp-mol-viewer-shell .fp-src-measured {
+  background: rgba(34, 197, 94, 0.22);
+  color: #86efac;
+  border: 1px solid rgba(34, 197, 94, 0.45);
+}
+.fp-mol-viewer-shell .fp-src-novel-pair {
+  background: rgba(56, 189, 248, 0.20);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+}
+.fp-mol-viewer-shell .fp-src-novel-site {
+  background: rgba(192, 132, 252, 0.22);
+  color: #d8b4fe;
+  border: 1px solid rgba(192, 132, 252, 0.45);
+}
 .fp-mol-viewer-shell .fp-mol-mut-name {
   font-weight: 700;
   color: #f8fafc;
@@ -980,12 +1068,25 @@ function showSiteInspector(inspectorEl, site, isHovering) {
   const title = document.createElement("div");
   title.className = "fp-mol-hover-title";
   title.textContent = `${site.wt_b}${site.pos_b} (Site #${site.site_rank})`;
+  if (site.site_status) {
+    const srcPill = document.createElement("span");
+    const srcCls =
+      site.site_status === "Novel site"
+        ? "fp-src-novel-site"
+        : site.site_status === "Novel pair"
+          ? "fp-src-novel-pair"
+          : "fp-src-measured";
+    srcPill.className = `fp-src-pill ${srcCls}`;
+    srcPill.textContent = site.site_status === "Measured" ? "Real DMS" : site.site_status;
+    title.appendChild(srcPill);
+  }
   titleWrap.appendChild(pill);
   titleWrap.appendChild(title);
 
   const dist = document.createElement("div");
   dist.className = "fp-mol-hover-dist";
-  dist.textContent = `Cβ–Cβ ${site.cb_dist.toFixed(2)} Å • ${site.n_advantageous}/${site.n_tested} advantageous${site.n_true_rescues > 0 ? ` • ${site.n_true_rescues} ★` : ""}`;
+  const virtTxt = site.n_novel > 0 ? ` • ${site.n_novel}/${site.n_tested} virtual` : "";
+  dist.textContent = `Cβ–Cβ ${site.cb_dist.toFixed(2)} Å • ${site.n_advantageous}/${site.n_tested} advantageous${virtTxt}${site.n_true_rescues > 0 ? ` • ${site.n_true_rescues} ★` : ""}`;
   hdr.appendChild(titleWrap);
   hdr.appendChild(dist);
 
@@ -1004,7 +1105,13 @@ function showSiteInspector(inspectorEl, site, isHovering) {
     grid.className = "fp-mol-mut-grid";
     for (const m of muts.slice(0, 7)) {
       const chip = document.createElement("div");
-      chip.className = "fp-mol-mut-chip" + (m.exp_is_rescue ? " fp-chip-rescue" : "");
+      const statusChipCls =
+        m.pair_status === "Novel site"
+          ? " fp-chip-novel-site"
+          : m.pair_status === "Novel pair"
+            ? " fp-chip-novel-pair"
+            : "";
+      chip.className = "fp-mol-mut-chip" + (m.exp_is_rescue ? " fp-chip-rescue" : statusChipCls);
 
       const name = document.createElement("span");
       name.className = "fp-mol-mut-name";
@@ -1014,6 +1121,13 @@ function showSiteInspector(inspectorEl, site, isHovering) {
         star.className = "fp-star-badge";
         star.textContent = "★";
         name.appendChild(star);
+      } else if (m.pair_status && m.pair_status !== "Measured") {
+        const vtag = document.createElement("span");
+        vtag.className =
+          "fp-src-pill " +
+          (m.pair_status === "Novel site" ? "fp-src-novel-site" : "fp-src-novel-pair");
+        vtag.textContent = m.pair_status === "Novel site" ? "Virt" : "Nov";
+        name.appendChild(vtag);
       }
 
       const stats = document.createElement("span");

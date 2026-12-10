@@ -1,12 +1,46 @@
 # FP_MutPred — First-to-Second Shell Epistasis & Compensatory Rescue Benchmark
 
-A reproducible machine learning benchmark, 3D-structure-aware PyTorch interaction model, and interactive rescue-recommender app for **first-to-second shell epistasis** across enzyme active sites and protein–protein binding interfaces.
+**Author:** Hyunsoo Ryu *(Individual Project)*
 
-Given a deleterious **first-shell** mutation ($<5.0\text{ \AA}$ from catalytic residues, cofactor, or binding partner), the goal is to predict non-additive pairwise epistasis ($\Delta_{\text{epi}}$) and rank candidate **second-shell** ($5.0\text{--}9.0\text{ \AA}$) mutations most likely to restore function (**compensatory rescues**).
+A reproducible machine learning benchmark, 3D-structure-aware PyTorch interaction model, and interactive full-PDB virtual screening app for **first-to-second shell epistasis** across enzyme active sites and protein–protein binding interfaces.
 
 ---
 
-## 1. Datasets, 3D Shell Annotation & Quantitative Definitions
+## 1. The Gap in Drug Discovery & Development
+
+Modern protein therapeutics, enzyme biocatalysts, and drug-target resistance studies all hinge on understanding **pairwise epistasis**—how a mutation outside the immediate binding pocket alters the functional effect of a mutation right inside it:
+
+* **Antimicrobial Resistance Evolution (`CTX-M-14` $\beta$-Lactamase):** Clinical resistance to next-generation $\beta$-lactam antibiotics (e.g., switching from ampicillin to cefotaxime) frequently arises when an active-site (`1st-shell`) mutation changes substrate specificity at the cost of stability or activity, and a nearby **`2nd-shell` compensatory mutation** ($5.0\text{--}9.0\text{ \AA}$) restores catalytic efficiency.
+* **Oncogenic Signaling & Drug-Target Interfaces (`KRAS–RAF1`):** KRAS is one of the most intensively targeted oncogenes in cancer drug discovery; mutations across its effector-binding interface remodel RAF1 binding through non-additive allosteric and second-shell interactions.
+* **Biologics & Antibody-Domain Engineering (`GB1–IgG Fc`):** Affinity maturation of therapeutic binding scaffolds requires tuning interfacial contacts without destabilizing the fold—often relying on second-shell buttressing substitutions to rescue deleterious first-shell changes.
+* **Biocatalysis (`TrpB`):** Engineering enzymes for non-native pharmaceutical synthesis routinely stalls at deleterious active-site mutations that require second-shell rescues to traverse evolutionary fitness valleys.
+
+### Why Existing Computational Methods Fall Short
+1. **Additive baselines fail on rescues:** Assuming $\hat{y}_{AB} = y_A + y_B - y_{\text{WT}}$ ($\Delta_{\text{epi}} = 0$) systematically misses sign-epistatic compensatory rescues where a second-shell mutation restores a broken first-shell mutant.
+2. **Unsupervised protein language models miss pairwise & substrate-specific epistasis:** Zero-shot PLM log-likelihood ratios (e.g., ESM-2 LLR sums) are additive across sites and cannot predict assay- or ligand-specific rescues (e.g., zero-shot $\rho = 0.005$ on GB1).
+3. **Experimental and physics bottlenecks:** Exhaustive double-mutant deep mutational scanning (DMS) scales quadratically ($O(L^2 \cdot 19^2)$), while full atomic MD / Rosetta repacking is too slow to screen every second-shell combination interactively.
+4. **Lack of leakage-free multi-protein benchmarks:** Existing epistasis evaluations rarely separate *unseen residue contacts* (`held_out_pairs`), *unseen deleterious first-shell mutants* (`held_out_rescue`), and *completely unseen protein folds* (`lopo`).
+
+**Scope:** `FP_MutPred` directly targets this gap as a **known-site epistatic rescue and 2nd-shell tuning framework** (given a known active-site or binding-interface PDB structure and a deleterious 1st-shell mutation, predict $\Delta_{\text{epi}}$ and rank 2nd-shell rescue substitutions). It is not a *de novo* binding-site finder.
+
+---
+
+## 2. High-Level Technical Approach & System Overview
+
+![FP_MutPred High-Level Technical Overview and Multimodal Architecture](results/figures/fig0_pipeline_overview.png)
+
+`FP_MutPred` combines **frozen protein language model embeddings** with **explicit 3D crystal-structure geometry** inside a lightweight, reproducible PyTorch architecture:
+
+1. **Standardized 3D-Annotated Corpus:** Aligns five real DMS double-mutant assays across four protein families (`CTX-M-14 Amp/Ctx`, `TrpB`, `GB1`, `KRAS–RAF1`; 166,058 standardized double mutants) to wild-type crystal structures (`1YLT`, `8VHH`, `1FCC`, `6VJJ`) via BioPython to classify residues into `1st` ($<5.0\text{ \AA}$), `2nd` ($5.0\text{--}9.0\text{ \AA}$), and `distal` ($>9.0\text{ \AA}$) shells.
+2. **Fast Disk-Cached Multimodal Representations:** Extracts frozen `esm2_t12_35M_UR50D` single-mutant delta embeddings ($\Delta h_i = h_i^{\text{mut}} - h_i^{\text{WT}}$) **once** on WT + single mutants only (4,138 single mutants in 35.3s on Apple Silicon) alongside a 12-dim 3D pairwise structural geometry vector ($C_\beta\text{--}C_\beta$ distance, min heavy-atom distance, active-site/interface distances, WT SASA, shell-pair encoding).
+3. **Structure-Gated Pairwise Interaction Network:** Learns a residual epistasis predictor $\hat{\Delta}_{\text{epi}}$ via weight-shared embedding projections, bilinear + Hadamard + $|\Delta z|$ interactions, and **FiLM-style 3D geometry gating**, predicting $\hat{y}_{AB} = (y_A + y_B - y_{\text{WT}}) + \hat{\Delta}_{\text{epi}}$. For cross-protein zero-shot transfer (`lopo`), a bounded `SaturatingMonotonicGlobalEpistasis` block separates universal assay floor/ceiling saturation from local structural interactions.
+4. **Zero-Leakage Evaluation & Full-PDB Virtual Screening:** Verifies zero data leakage across four generalization splits via automated `pytest` checks (22 tests) and deploys saved checkpoints into an interactive **Streamlit v2 + 3Dmol.js** application supporting **Full-PDB Virtual 2nd-Shell Screening** across every 2nd-shell PDB residue $\times$ all 19 amino acids (2,641 total candidates) with color-coded `Measured` / `Novel pair` / `Novel site` provenance.
+
+---
+
+## 3. Detailed Method & Implementation
+
+### 3.1 Datasets, 3D Shell Annotation & Quantitative Definitions
 
 The benchmark spans **five standardized datasets across four protein families**—two enzyme active sites (CTX-M-14 $\beta$-lactamase on ampicillin & cefotaxime; TrpB) and two protein–protein binding interfaces (GB1–IgG Fc; KRAS–RAF1 RBD).
 
@@ -31,26 +65,25 @@ Wild-type crystal structures are fetched from RCSB PDB and sequence-aligned to D
 
 ---
 
-## 2. Zero-Leakage Splits & Models
-
-### Split Strategies (`src/splits.py`, `seed=42`)
+### 3.2 Zero-Leakage Splits (`src/splits.py`, `seed=42`)
 1. **`random`**: Stratified 80/10/10 reference baseline across all 5 datasets.
 2. **`held_out_pairs`** (CTX-M-14, GB1 & KRAS–RAF1): 70/15/15 split over canonical unordered position pairs `(min(pos_a, pos_b), max(pos_a, pos_b))`, stratified by `(shell_pair, pair_has_rescue)`. Zero pair overlap across splits.
 3. **`held_out_rescue`** (all 5 datasets): 70/15/15 split over unique deleterious 1st-shell single mutations `(pos_a, mut_a)`, stratified by rescue tier. Cross-slot rows containing held-out mutations in `(pos_b, mut_b)` are excluded from training, guaranteeing zero mutation leakage in either slot.
 4. **`lopo` (Leave-One-Protein-Out)**: Zero-shot cross-protein transfer across all **four** protein families (`ctxm14`, `trpb`, `gb1`, `kras`). `ctxm14_amp` and `ctxm14_ctx` are always held out together so CTX-M-14 never leaks across substrates. Targets and single-mutant inputs are normalized per dataset by each assay's zero-leakage **single-mutant floor span** (`|q_0.02(y_single - y_WT)|`, mapping WT $\to 0$ and dead floor $\to -1$ strictly from `y_a, y_b, y_wt` without ever touching double-mutant labels), with protein-family balanced sample weights so small landscapes (TrpB) contribute equally to large ones (CTX-M-14, GB1).
 
-### Features & Models (`src/features.py`, `src/models.py`)
+### 3.3 Features, Models & Full-PDB Virtual Screening (`src/features.py`, `src/models.py`)
 * **Disk-Cached Frozen ESM-2 Embeddings:** `facebook/esm2_t12_35M_UR50D` (480-dim) is run once on WT + single mutants only (**4,138 single mutants** across all 4 proteins: 323 CTX-M-14, 76 TrpB, 1,045 GB1, 2,694 KRAS; **35.3s total** on Apple Silicon `mps`) to cache $\Delta h_i = h_i^{\text{mut}} - h_i^{\text{WT}}$ and masked marginal log-likelihood ratios to `data/cache/*.pt`.
-* **12-Dim 3D Pairwise Geometry:** $C_\beta\text{--}C_\beta$ distance ($C_\alpha$ for Gly), minimum heavy-atom pair distance, active-site/interface distances (`dist_site_a`, `dist_site_b`), monomer WT Shrake-Rupley SASA (`sasa_a`, `sasa_b`), and 6 one-hot `shell_pair` indicators.
+* **12-Dim 3D Pairwise Geometry:** $C_\beta\text{--}C_\beta$ distance ($C_\alpha$ for Gly), minimum heavy-atom pair distance, active-site/interface distances (`dist_site_a`, `dist_site_b`), monomer WT Shrake-Rupley SASA (`sasa_a`, `sasa_b`), and 6 one-hot `shell_pair` indicators (z-standardized on continuous indices `0..5` using training-split statistics only).
 * **Evaluated Models:**
   1. **Additive Baseline:** $\hat{y}_{AB} = y_A + y_B - y_{\text{WT}}$ ($\hat{\Delta}_{\text{epi}} = 0$).
   2. **Zero-Shot ESM-2:** Unsupervised masked marginal LLR sum ($\text{LLR}_A + \text{LLR}_B$).
   3. **LightGBM:** Gradient-boosted trees on 98 tabular features (80 one-hot AA + 6 physicochemical deltas + 12 3D geometry), augmented in LOPO with 5 floor-normalized single-mutant global-epistasis features under positive `monotone_constraints`.
-  4. **PyTorch Pairwise Interaction Network (`pytorch_seq_only` vs. `pytorch_seq_plus_3d`):** Weight-shared projection ($\Delta h \to d=64$ within-protein / $d=32$ LOPO, LayerNorm, GELU, Dropout), bilinear + Hadamard + $|\Delta z|$ interaction block, optional 3D structural encoder with learned FiLM-style interaction gating (`seq_plus_3d`), trained with AdamW, Huber loss, and early stopping on validation Spearman $\rho$. In LOPO, a bounded **Saturating Monotonic Global Epistasis** block (`SaturatingMonotonicGlobalEpistasis`) + 9-dim biophysical complementarity encoder decomposes cross-protein epistasis into universal monotonic floor/ceiling saturation plus a 3D/ESM-2 pairwise residual.
+  4. **PyTorch Pairwise Interaction Network (`pytorch_seq_only` vs. `pytorch_seq_plus_3d`):** Weight-shared projection ($\Delta h \to d=64$ within-protein / $d=32$ LOPO, `LayerNorm`, `GELU`, `Dropout(0.2)`), bilinear + Hadamard + $|\Delta z|$ interaction block, optional 3D structural encoder with learned FiLM-style interaction gating (`seq_plus_3d`), trained with `AdamW`, `HuberLoss`, and early stopping on validation Spearman $\rho$. In LOPO, a bounded **Saturating Monotonic Global Epistasis** block (`SaturatingMonotonicGlobalEpistasis`) + 9-dim biophysical complementarity encoder decomposes cross-protein epistasis into universal monotonic floor/ceiling saturation plus a 3D/ESM-2 pairwise residual.
+* **Full-PDB Virtual 2nd-Shell Screening (`scripts/cache_virtual_screen.py`):** Pre-caches frozen ESM-2 delta embeddings and 1st–2nd shell 3D geometry for **every 2nd-shell position in each crystal structure $\times$ all 19 mutant amino acids** (`data/cache/*_virtual_2nd_shell.pt`, leaving benchmark caches untouched): **817** muts (43 sites) for CTX-M-14, **893** (47 sites) for TrpB, **399** (21 sites) for GB1, and **532** (28 sites) for KRAS–RAF1. Candidates carry explicit provenance (`Measured`, `Novel pair` using real measured $y_B$, or `Novel site` using direct model $\hat{\Delta}_{\text{epi}}$ + ESM-2 LLR-calibrated $y_B$ proxy) and can be ranked by either `Pred ŷ_AB` or purely by `Pred Δ_epi`.
 
 ---
 
-## 3. Setup & Full Reproduction Guide
+## 4. Setup & Instructions to Run or Use the Tool
 
 Tested on macOS (Apple Silicon `mps` with automatic CPU fallback) and Python 3.12 (`>=3.10`).
 
@@ -60,16 +93,25 @@ uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e .
 ```
 
-### End-to-End Pipeline Commands
+### Quick Start: Launch the Interactive Rescue Recommender & Virtual Screener
+All processed datasets, cached embeddings (including full-PDB virtual 2nd-shell caches), and trained checkpoints are included or reproducible via the commands below. To launch the interactive 3D app directly:
+```bash
+.venv/bin/streamlit run app/demo.py
+```
+
+### Full End-to-End Reproduction Pipeline
 ```bash
 # Step 1: Download raw DMS files & wild-type PDBs, annotate 3D shells, build data/processed/*.csv
 .venv/bin/python scripts/prepare_data.py
 
-# Step 2: Run zero-leakage, epistasis math, PDB alignment, and pipeline unit tests (20 tests)
+# Step 2: Run zero-leakage, epistasis math, PDB alignment, virtual-screen, and AppTest checks (22 tests)
 .venv/bin/pytest -v
 
 # Step 3: Extract & disk-cache frozen ESM-2 delta embeddings + 3D pairwise geometry
 .venv/bin/python scripts/cache_embeddings.py
+
+# Step 3b (for Virtual Screen mode): Pre-cache ALL PDB 2nd-shell positions x 19 AAs
+.venv/bin/python scripts/cache_virtual_screen.py
 
 # Step 4 (optional standalone): Run Additive, Zero-Shot ESM-2, and LightGBM baselines only
 .venv/bin/python scripts/run_baselines.py
@@ -79,6 +121,7 @@ uv pip install --python .venv/bin/python -e .
 
 # Step 6: Export final CSV tables (results/tables/) and 300-DPI PNG/SVG figures (results/figures/)
 .venv/bin/python scripts/generate_figures.py
+.venv/bin/python scripts/generate_overview_figure.py
 
 # Step 7: Launch interactive Streamlit v2 + 3Dmol.js + ECharts 2nd-shell rescue recommender
 .venv/bin/streamlit run app/demo.py
@@ -86,11 +129,11 @@ uv pip install --python .venv/bin/python -e .
 
 ---
 
-## 4. Final Benchmark & Ablation Results
+## 5. Final Benchmark & Ablation Results
 
 Full 95-row benchmark metrics are in [`results/tables/benchmark_metrics.csv`](results/tables/benchmark_metrics.csv), controlled 3D ablations (38 rows across `all_pairs` and `unseen_1st_2nd`) in [`results/tables/ablation_metrics.csv`](results/tables/ablation_metrics.csv) (with per-model `1st-2nd` breakdowns in [`results/tables/ablation_1st2nd.csv`](results/tables/ablation_1st2nd.csv)), 4-protein LOPO cross-protein metrics (25 rows) in [`results/tables/lopo_metrics.csv`](results/tables/lopo_metrics.csv), and Top-$K$ curves in [`results/tables/topk_curves.csv`](results/tables/topk_curves.csv). Rescue ranking metrics (AUROC, AUPRC, Top-$K$ Hit Rate) are evaluated strictly on the deleterious 1st-shell candidate pool (`shell_a == "1st"` and `y_a < -0.30`). Bold values mark the best score across all 5 evaluated models for each `(dataset, split)`.
 
-### 4.1 Model Comparison Across Generalization Regimes
+### 5.1 Model Comparison Across Generalization Regimes
 
 ![Model Comparison Across Generalization Regimes](results/figures/fig1_model_comparison.png)
 
@@ -181,7 +224,7 @@ Full 95-row benchmark metrics are in [`results/tables/benchmark_metrics.csv`](re
 
 ---
 
-### 4.2 Controlled 3D Structural Geometry Ablation (`seq_only` vs. `seq_plus_3d`)
+### 5.2 Controlled 3D Structural Geometry Ablation (`seq_only` vs. `seq_plus_3d`)
 
 ![Controlled 3D Structural Geometry Ablation](results/figures/fig2_ablation_3d_geometry.png)
 
@@ -206,7 +249,7 @@ Adding 3D structural geometry lifts $\rho(\Delta_{\text{epi}})$ on **8 of 9** wi
 
 ---
 
-### 4.3 Top-$K$ Compensatory Rescue Hit-Rate Curves
+### 5.3 Top-$K$ Compensatory Rescue Hit-Rate Curves
 
 ![Top-K Compensatory Rescue Hit-Rate Curves](results/figures/fig3_topk_rescue_curves.png)
 
@@ -214,7 +257,7 @@ On unseen deleterious 1st-shell mutations (`held_out_rescue`), `pytorch_seq_plus
 
 ---
 
-### 4.4 CTX-M-14 Substrate Shift: Second-Shell Epistasis Rewiring
+### 5.4 CTX-M-14 Substrate Shift: Second-Shell Epistasis Rewiring
 
 ![CTX-M-14 Substrate Shift](results/figures/fig4_ctxm14_substrate_shift.png)
 
@@ -222,19 +265,20 @@ Across 46,930 matched CTX-M-14 double mutants measured on ampicillin vs. cefotax
 
 ---
 
-## 5. Interactive Streamlit v2 Application (`app/demo.py`)
+## 6. Interactive Streamlit v2 Application & Virtual Screening (`app/demo.py`)
 
 Launch with `.venv/bin/streamlit run app/demo.py`. The app is wired directly to the saved checkpoints in `results/checkpoints/`, cached ESM-2 + 3D geometry tables in `data/cache/`, and exported benchmark CSVs in `results/tables/`:
 
 * **Two-Tab Workspace:**
-  1. **Rescue Recommender:** Select any of the 5 datasets (`CTX-M-14 Amp`, `CTX-M-14 Ctx`, `TrpB`, `GB1`, `KRAS–RAF1`), model (`PyTorch ESM-2 + 3D` or `LightGBM`), and deleterious 1st-shell mutation to inspect top-ranked 2nd-shell rescue candidates, predicted vs. experimental $\Delta_{\text{epi}}$ and $y_{AB}$, 3D active-site/interface distances, per-position amino-acid epistasis profiles, and (for CTX-M-14) interactive Ampicillin vs. Cefotaxime substrate-rewiring comparisons.
+  1. **Rescue Recommender:** Select any of the 5 datasets (`CTX-M-14 Amp`, `CTX-M-14 Ctx`, `TrpB`, `GB1`, `KRAS–RAF1`), model (`PyTorch ESM-2 + 3D` or `LightGBM`), and deleterious 1st-shell mutation to inspect top-ranked 2nd-shell rescue candidates, predicted vs. experimental $\Delta_{\text{epi}}$ and $y_{AB}$, 3D active-site/interface distances, per-position 19-AA epistasis profiles, and (for CTX-M-14) interactive Ampicillin vs. Cefotaxime substrate-rewiring comparisons.
   2. **Benchmark & Ablations Explorer:** Interactive Apache ECharts views (`app/charts.py`) of model comparisons, 3D geometry ablations, LOPO transfer, and Top-$K$ rescue curves backed by `results/tables/*.csv`.
-* **Persistent 3Dmol.js Structure Viewer (`app/mol3d_viewer.py`):** Full-width 3D crystal structure viewer with bound ligands/partners (`7K2Y` Ampicillin/AIX, `4PM5` Cefotaxime/CE3, `8VHH` PLP, `1FCC` IgG-Fc, `6VJJ` RAF1 RBD), site-grouped 2nd-shell coloring, simultaneous 1st-shell residue display with hover inspection and click-to-switch, side-by-side residue mutation inspector, and monotonic clamped wheel/button zoom.
-* **Shareable Deep Links, Exports & Dual Theme:** Selections (`dataset`, `model`, `mut`, `top_k`) sync to URL query parameters, ranked tables and benchmark metrics support one-click CSV download, and `.streamlit/config.toml` provides dual light/dark theming.
+* **Full-PDB Virtual 2nd-Shell Screening Mode:** Switch **2nd-shell candidate pool** in the sidebar to **Virtual screen (all 19 AAs)** to scan every 2nd-shell residue in the crystal structure $\times$ all 19 mutant amino acids, toggle **Rank virtual candidates by** (`Pred ŷ_AB` vs. pure `Pred Δ_epi`), or filter to **Show novel untested pairs only**. Real and virtual candidates are consistently color-coded and text-badged across the 3D viewer, hover inspector, tables, and ECharts bars: **Emerald** = `Measured` (Real DMS), **Sky Blue** = `Novel pair` (untested double, real measured $y_B$), and **Violet** = `Novel site` (untested PDB 2nd-shell site with ESM-2 LLR-calibrated $y_B$).
+* **Persistent 3Dmol.js Structure Viewer (`app/mol3d_viewer.py`):** Full-width 3D crystal structure viewer with bound ligands/partners (`7K2Y` Ampicillin/AIX, `4PM5` Cefotaxime/CE3, `8VHH` PLP, `1FCC` IgG-Fc, `6VJJ` RAF1 RBD), site-grouped 2nd-shell coloring (`Rank`, `Pred Δ_epi`, `Real vs. Virtual`, `Substrate`), simultaneous 1st-shell residue display with hover inspection and click-to-switch, side-by-side residue mutation inspector, and monotonic clamped wheel/button zoom.
+* **Shareable Deep Links, Exports & Dual Theme:** Selections (`dataset`, `model`, `screen_mode`, `rank_by`, `mut`, `top_k`) sync to URL query parameters, ranked tables and benchmark metrics support one-click CSV download, and `.streamlit/config.toml` provides dual light/dark theming.
 
 ---
 
-## 6. Repository Structure
+## 7. Repository Structure
 
 ```text
 .
@@ -246,39 +290,43 @@ Launch with `.venv/bin/streamlit run app/demo.py`. The app is wired directly to 
 ├── data/
 │   ├── raw/                          # Downloaded DMS files & wild-type PDBs (1YLT, 4PM5, 7K2Y, 8VHH, 1FCC, 6VJJ)
 │   ├── processed/                    # Standardized CSVs (ctxm14_amp, ctxm14_ctx, trpb, gb1, kras_raf1)
-│   └── cache/                        # Disk-cached ESM-2 single-mutant delta tensors (.pt) & 3D geometry
+│   └── cache/                        # Disk-cached ESM-2 single-mutant delta tensors, 3D geometry & virtual 2nd-shell caches
 ├── src/
 │   ├── __init__.py
 │   ├── data_utils.py                 # Download, BioPython PDB shell annotation, epistasis & rescue labels
 │   ├── splits.py                     # Zero-leakage splitters (random, held_out_pairs, held_out_rescue, lopo)
-│   ├── features.py                   # Frozen ESM-2 delta embeddings, masked LLRs, 3D geometry & SASA
+│   ├── features.py                   # Frozen ESM-2 delta embeddings, masked LLRs, 3D geometry, SASA & virtual caches
 │   ├── models.py                     # Additive, Zero-Shot ESM-2, LightGBM, PyTorch Pairwise Interaction Net
 │   └── metrics.py                    # Spearman rho, RMSE, AUROC, AUPRC, Top-K Rescue Hit Rate
 ├── scripts/
 │   ├── prepare_data.py               # Step 1 CLI: raw ingestion & 3D shell annotation
 │   ├── cache_embeddings.py           # Step 3 CLI: frozen ESM-2 + 3D geometry caching
+│   ├── cache_virtual_screen.py       # Step 3b CLI: full-PDB 2nd-shell x 19 AA virtual-screen cache builder
 │   ├── run_baselines.py              # Step 4 CLI: baseline evaluation
 │   ├── run_benchmark.py              # Step 5 CLI: full benchmark + ablations + LOPO + checkpoints
-│   └── generate_figures.py           # Step 6 CLI: export tables & 300-DPI PNG/SVG figures
+│   ├── generate_figures.py           # Step 6 CLI: export tables & 300-DPI PNG/SVG figures (fig1–fig4)
+│   ├── generate_overview_figure.py   # High-level technical overview diagram generator (fig0)
+│   ├── generate_reports.py           # Optional Word (.docx) technical report generator (EN & KO)
+│   └── generate_presentation.py      # Optional 16:9 PowerPoint (.pptx) deck generator
 ├── models/                           # Saved per-split PyTorch & LightGBM checkpoints
 ├── results/
 │   ├── baselines.csv                 # Step 4 baseline results
 │   ├── benchmark_summary.csv         # Step 5 full 95-row combined benchmark summary
 │   ├── tables/                       # benchmark_metrics, ablation_metrics, ablation_1st2nd, lopo_metrics, topk_curves
-│   ├── figures/                      # Publication PNG (300 DPI) & SVG figures (fig1–fig4)
+│   ├── figures/                      # Publication PNG (300 DPI) & SVG figures (fig0–fig4)
 │   └── checkpoints/                  # Saved PyTorch & LightGBM weights wired to the Streamlit app
 ├── app/
-│   ├── demo.py                       # Streamlit v2 2nd-shell rescue recommender & benchmark explorer
-│   ├── charts.py                     # Interactive Apache ECharts option builders
+│   ├── demo.py                       # Streamlit v2 2nd-shell rescue recommender, virtual screener & benchmark explorer
+│   ├── charts.py                     # Interactive Apache ECharts option builders (with Real vs. Virtual coloring)
 │   └── mol3d_viewer.py               # Persistent 3Dmol.js viewer & side-by-side residue inspector
 └── tests/
-    ├── test_pipeline.py              # Unit tests for shell math, features, metrics, models & demo smoke test
+    ├── test_pipeline.py              # Unit tests for shell math, features, metrics, models, virtual screen & AppTest
     └── test_splits.py                # Strict zero-leakage split verification tests
 ```
 
 ---
 
-## 7. Limitations & Future Work
+## 8. Limitations & Future Work
 
 1. **LOPO Cross-Protein Transfer — Global vs. Specific Epistasis:** Zero-leakage single-mutant floor normalization + bounded monotonic global epistasis dramatically improves zero-shot LOPO transfer across all 5 targets—lifting PyTorch $\rho(\Delta_{\text{epi}})$ to `0.804` (`ctxm14_amp`), `0.780` (`ctxm14_ctx`), `0.589` (`trpb`), `0.439` (`kras_raf1`), and `0.204` (`gb1`), and cutting RMSE by **18–53% below the Additive baseline on all 5 targets**. However, much of this zero-shot gain comes from universal global epistasis (floor/ceiling saturation); predicting **fold-specific local structural epistasis** on an unseen protein (especially on small binding domains like GB1 where $\rho(\Delta_{\text{epi}}) = 0.204$ and overall $\rho(y_{AB})$ remains near the additive ceiling) will require training across a much broader multi-protein DMS corpus (e.g., 15–30+ ProteinGym multi-mutant assays) with structure-conditioned inverse-folding embeddings (`ESM-IF1`, `ProteinMPNN`, or `ThermoMPNN`).
 2. **Assay Scale Heterogeneity Across Proteins:** While CTX-M-14, TrpB, and GB1 share a common $\log_{10}$ relative-to-WT scale ($\tau_{\text{rescue}} = -0.15$), KRAS–RAF1 DiMSum bindingPCA scores are normalized per block with stop codons near $-1.0$ and therefore use a scale-aware partial rescue cutoff ($y_{AB} > -0.50$, gain $\ge +0.10$). Additionally, KRAS residues beyond position 167 (disordered C-terminal tail absent from `6VJJ`) are excluded from 3D analysis.
