@@ -522,7 +522,7 @@ def build_viewer_payload(
         ligand_payload = {
             "resn": "PLP",
             "label": "PLP Cofactor",
-            "color": "#FFB300",
+            "color": "#FACC15",
             "label_fg": "#0e1117",
             "centroid": pdb_cache["ligand_centroid"],
         }
@@ -530,7 +530,7 @@ def build_viewer_payload(
         ligand_payload = {
             "resn": "GNP",
             "label": "GTP analog (GNP)",
-            "color": "#FFB300",
+            "color": "#FACC15",
             "label_fg": "#0e1117",
             "centroid": pdb_cache["ligand_centroid"],
         }

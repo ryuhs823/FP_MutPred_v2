@@ -92,15 +92,15 @@ CTXM14_LIGAND_VIEWER_CFG: Dict[str, Dict[str, object]] = {
         "pdb_file": "7K2Y.pdb",
         "ligand_resn": "AIX",
         "ligand_label": "Ampicillin (AIX)",
-        "ligand_color": "#00E5FF",
+        "ligand_color": "#FACC15",
         "label_fg": "#0e1117",
     },
     "ctxm14_ctx": {
         "pdb_file": "4PM5.pdb",
         "ligand_resn": "CE3",
         "ligand_label": "Cefotaxime (CE3)",
-        "ligand_color": "#FF2EF5",
-        "label_fg": "white",
+        "ligand_color": "#FACC15",
+        "label_fg": "#0e1117",
     },
 }
 
@@ -691,7 +691,7 @@ def build_py3dmol_html(
     elif protein == "trpb":
         view.setStyle(
             {"chain": chain_id, "resn": "PLP"},
-            {"stick": {"color": "#FFB300", "radius": 0.24}, "sphere": {"color": "#FFB300", "scale": 0.30}},
+            {"stick": {"color": "#FACC15", "radius": 0.24}, "sphere": {"color": "#FACC15", "scale": 0.30}},
         )
     elif protein in {"gb1", "kras"}:
         partner_chain = meta["partner_chain_id"]
@@ -1290,11 +1290,11 @@ def render_candidates_and_viewer(
             "substrate": "**Green** = Shared (Amp + Ctx) | **Blue** = Amp-only | **Orange** = Ctx-only | **Slate** = Non-rescue",
         }[payload["color_mode"]]
         context_note = {
-            "ctxm14_amp": "**Cyan** = Ampicillin (`AIX`); amber sticks = catalytic quartet.",
-            "ctxm14_ctx": "**Magenta** = Cefotaxime (`CE3`); amber sticks = catalytic quartet.",
-            "trpb": "**Amber** = PLP cofactor.",
+            "ctxm14_amp": "**Yellow** = Ampicillin (`AIX`); amber sticks = catalytic quartet.",
+            "ctxm14_ctx": "**Yellow** = Cefotaxime (`CE3`); amber sticks = catalytic quartet.",
+            "trpb": "**Yellow** = PLP cofactor.",
             "gb1": "**Blue** ribbon = IgG-Fc partner chain (Chain A).",
-            "kras_raf1": "**Blue** ribbon = bound RAF1 RBD (Chain B); **amber** = bound GTP analog (`GNP`).",
+            "kras_raf1": "**Blue** ribbon = bound RAF1 RBD (Chain B); **yellow** = bound GTP analog (`GNP`).",
         }[dataset_key]
         st.caption(
             f"PDB `{pdb_name}` ({n_first_sites} 1st-shell & {n_unique_sites} 2nd-shell sites) | "
